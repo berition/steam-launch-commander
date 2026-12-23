@@ -1,0 +1,13 @@
+[plugin]
+id = "dev.psyberition.steam-launch-commander"
+name = "Steam Launch Commander"
+version = "0.1.0"
+author = "PSYberition"
+description = "Applies steam-launch-commander %command% to Steam games at launch."
+
+[backend]
+entry = "backend/main.lua"
+sources = ["backend/*.lua"]
+
+[frontend]
+entry = "frontend/index.tsx"
