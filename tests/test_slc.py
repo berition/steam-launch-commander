@@ -7,6 +7,7 @@ import json
 import os
 import pathlib
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -632,6 +633,349 @@ console.log('HOOK_OK');
         res = subprocess.run(["node", "--experimental-strip-types", "--input-type=module", "-e", script], capture_output=True, text=True)
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertIn("HOOK_OK", res.stdout)
+
+
+MILLENNIUM_BACKEND_HARNESS = r"""-- Loads a plugin backend with a stub of Millennium's Lua runtime.
+-- args: <backend.lua> <mode: json|cjson|none> <state_dir>
+-- Millennium registers lua-cjson as "json"; requiring "cjson" fails there.
+local backend, mode, state_dir = arg[1], arg[2], arg[3]
+
+local real_require = require
+local provided = { logger = true, millennium = true, fs = true, utils = true, http = true, regex = true, datetime = true }
+if mode == "json" then provided.json = true end
+if mode == "cjson" then provided.cjson = true end
+
+local logs = {}
+local modules = {
+    logger = setmetatable({}, { __index = function(_, level)
+        return function(_, msg) logs[#logs + 1] = level .. ": " .. tostring(msg) end
+    end }),
+    millennium = { ready = function() logs[#logs + 1] = "ready" return true end },
+    fs = {
+        exists = function(p) local f = io.open(p, "rb") if f then f:close() return true end return os.rename(p, p) == true end,
+        remove = function(p) return os.remove(p) end,
+        parent_path = function(p) return (p:match("^(.*)/[^/]*$")) or "" end,
+        create_directories = function(p) return os.execute("mkdir -p '" .. p .. "'") end,
+        rename = function(a, b) return os.rename(a, b) end,
+    },
+}
+
+-- Stand-in for lua-cjson: Python's json via a subprocess, so the test does not
+-- depend on the backend's own fallback codec.
+local function shell_quote(s) return "'" .. s:gsub("'", "'\\''") .. "'" end
+local py_json = {}
+local function run_py(code, input)
+    local inp = os.tmpname()
+    local f = assert(io.open(inp, "wb")); f:write(input); f:close()
+    local p = assert(io.popen("python3 -c " .. shell_quote(code) .. " < " .. shell_quote(inp)))
+    local out = p:read("*a")
+    local ok = p:close()
+    os.remove(inp)
+    if not ok then error("python json failed") end
+    return out
+end
+function py_json.encode(v)
+    -- serialize Lua value to a Python literal via JSON-ish transport: use fallback? no.
+    -- Convert Lua tables to JSON using a simple encoder implemented here.
+    return py_json._encode(v)
+end
+function py_json.decode(s)
+    -- Ask Python to validate and re-emit canonical JSON, then parse with the
+    -- backend-independent parser below.
+    local canon = run_py("import json,sys; json.dump(json.load(sys.stdin), sys.stdout, ensure_ascii=False)", s)
+    return py_json._decode(canon)
+end
+
+-- Independent codec for the stub module (kept separate from backend code).
+local function enc(v)
+    local t = type(v)
+    if t == "string" then
+        return '"' .. v:gsub('[%c"\\]', function(c)
+            local map = { ['"'] = '\\"', ['\\'] = '\\\\', ['\n'] = '\\n', ['\r'] = '\\r', ['\t'] = '\\t' }
+            return map[c] or string.format("\\u%04x", c:byte())
+        end) .. '"'
+    elseif t == "number" then
+        if math.type and math.type(v) == "integer" then return string.format("%d", v) end
+        if v == math.floor(v) and math.abs(v) < 2^53 then return string.format("%d", v) end
+        return tostring(v)
+    elseif t == "boolean" then return tostring(v)
+    elseif t == "nil" then return "null"
+    elseif t == "table" then
+        local n, count = #v, 0
+        for _ in pairs(v) do count = count + 1 end
+        local parts = {}
+        if n > 0 and n == count then
+            for i = 1, n do parts[i] = enc(v[i]) end
+            return "[" .. table.concat(parts, ",") .. "]"
+        end
+        for k, val in pairs(v) do parts[#parts + 1] = enc(tostring(k)) .. ":" .. enc(val) end
+        return "{" .. table.concat(parts, ",") .. "}"
+    end
+    error("cannot encode " .. t)
+end
+py_json._encode = enc
+
+local function make_decoder()
+    local src, pos
+    local parse
+    local function ws() pos = src:find("[^ \t\r\n]", pos) or (#src + 1) end
+    local function str()
+        pos = pos + 1
+        local out = {}
+        while true do
+            local c = src:sub(pos, pos)
+            if c == '"' then pos = pos + 1 return table.concat(out) end
+            if c == "\\" then
+                local e = src:sub(pos + 1, pos + 1)
+                local map = { ['"'] = '"', ['\\'] = '\\', ['/'] = '/', n = '\n', r = '\r', t = '\t', b = '\b', f = '\f' }
+                if e == "u" then
+                    local cp = tonumber(src:sub(pos + 2, pos + 5), 16)
+                    pos = pos + 6
+                    if cp >= 0xD800 and cp <= 0xDBFF and src:sub(pos, pos + 1) == "\\u" then
+                        local lo = tonumber(src:sub(pos + 2, pos + 5), 16)
+                        if lo and lo >= 0xDC00 and lo <= 0xDFFF then cp = 0x10000 + (cp - 0xD800) * 1024 + (lo - 0xDC00); pos = pos + 6 end
+                    end
+                    if cp < 0x80 then out[#out + 1] = string.char(cp)
+                    elseif cp < 0x800 then out[#out + 1] = string.char(0xC0 + math.floor(cp / 64), 0x80 + cp % 64)
+                    elseif cp < 0x10000 then out[#out + 1] = string.char(0xE0 + math.floor(cp / 4096), 0x80 + math.floor(cp / 64) % 64, 0x80 + cp % 64)
+                    else out[#out + 1] = string.char(0xF0 + math.floor(cp / 262144), 0x80 + math.floor(cp / 4096) % 64, 0x80 + math.floor(cp / 64) % 64, 0x80 + cp % 64) end
+                else
+                    out[#out + 1] = assert(map[e], "bad escape")
+                    pos = pos + 2
+                end
+            else
+                out[#out + 1] = c
+                pos = pos + 1
+            end
+        end
+    end
+    parse = function()
+        ws()
+        local c = src:sub(pos, pos)
+        if c == '"' then return str() end
+        if c == "{" or c == "[" then
+            local is_arr = c == "["
+            local close = is_arr and "]" or "}"
+            local res, idx = {}, 1
+            pos = pos + 1
+            ws()
+            if src:sub(pos, pos) == close then pos = pos + 1 return res end
+            while true do
+                local key
+                if is_arr then key = idx idx = idx + 1 else ws() key = str() ws() assert(src:sub(pos, pos) == ":") pos = pos + 1 end
+                res[key] = parse()
+                ws()
+                local d = src:sub(pos, pos)
+                pos = pos + 1
+                if d == close then return res end
+                assert(d == ",", "bad json")
+            end
+        end
+        if src:sub(pos, pos + 3) == "true" then pos = pos + 4 return true end
+        if src:sub(pos, pos + 4) == "false" then pos = pos + 5 return false end
+        if src:sub(pos, pos + 3) == "null" then pos = pos + 4 return nil end
+        local num = src:match("^%-?%d+%.?%d*[eE]?[%+%-]?%d*", pos)
+        assert(num and num ~= "", "bad json at " .. pos)
+        pos = pos + #num
+        local n = tonumber(num)
+        return math.tointeger and (math.tointeger(n) or n) or n
+    end
+    return function(s) src, pos = s, 1 return parse() end
+end
+py_json._decode = make_decoder()
+
+modules.json = py_json
+modules.cjson = py_json
+
+require = function(name)
+    if provided[name] and modules[name] then return modules[name] end
+    if provided[name] then return {} end
+    if modules[name] or name == "json" or name == "cjson" then
+        error("module '" .. name .. "' not found:\n\tno field package.preload['" .. name .. "']", 2)
+    end
+    return real_require(name)
+end
+
+local chunk, load_err = loadfile(backend)
+assert(chunk, load_err)
+local ok, plugin = pcall(chunk)
+if not ok then
+    io.stderr:write("LOAD_FAILED: " .. tostring(plugin) .. "\n")
+    os.exit(1)
+end
+plugin.on_load()
+
+local state_file = state_dir .. "/steam-launch-commander/active-hooks.json"
+local failures = 0
+local function check(cond, msg)
+    if cond then print("ok: " .. msg) else failures = failures + 1 print("FAIL: " .. msg) end
+end
+
+local tricky = 'MANGOHUD=1 %command% -dx12 --name "quoted" C:\\Games\\x\nsecond\tline caf\xc3\xa9 \001'
+check(save_hook_backup(526870, tricky, false) == true, "save_hook_backup returns true")
+check(save_hook_backup(42, "", true) == true, "second save_hook_backup returns true")
+check(save_hook_backup(526870, "overwrite-attempt", false) == true, "repeat save keeps first original")
+
+local f = io.open(state_file, "rb")
+check(f ~= nil, "active-hooks.json written")
+if f then
+    local raw = f:read("*a"); f:close()
+    local pok, parsed = pcall(py_json._decode, raw)
+    check(pok and type(parsed) == "table", "active-hooks.json is valid JSON")
+    if pok and type(parsed) == "table" then
+        local a = parsed["526870"]
+        check(type(a) == "table" and a.original_options == tricky, "stored original options round-trip exactly")
+        check(type(a) == "table" and a.app_id == 526870 and a.is_shortcut == false, "stored app_id and is_shortcut")
+        local b = parsed["42"]
+        check(type(b) == "table" and b.original_options == "" and b.is_shortcut == true, "shortcut backup stored")
+    end
+end
+
+local list = list_hook_backups()
+local by_id = {}
+for _, e in ipairs(list) do by_id[e.app_id] = e end
+check(#list == 2, "list_hook_backups returns both backups (got " .. #list .. ")")
+check(by_id[526870] and by_id[526870].original_options == tricky and by_id[526870].is_shortcut == false, "listed backup keeps original options")
+check(by_id[42] and by_id[42].is_shortcut == true, "listed shortcut flag")
+
+check(clear_hook_backup(42) == true, "clear_hook_backup returns true")
+check(#list_hook_backups() == 1, "one backup left after clear")
+check(clear_hook_backup(526870) == true, "clear last backup")
+check(#list_hook_backups() == 0, "no backups left")
+local g = io.open(state_file, "rb")
+check(g == nil, "state file removed when empty")
+if g then g:close() end
+
+-- A backup written by an earlier plugin version (lua-cjson output) must still load.
+os.execute("mkdir -p '" .. state_dir .. "/steam-launch-commander'")
+local legacy = io.open(state_file, "wb")
+legacy:write('{"777":{"app_id":777,"original_options":"-novid \\"x\\"","is_shortcut":false}}')
+legacy:close()
+local legacy_list = list_hook_backups()
+check(#legacy_list == 1 and legacy_list[1].app_id == 777 and legacy_list[1].original_options == '-novid "x"', "reads existing cjson-written backup file")
+
+local ready = false
+for _, l in ipairs(logs) do if l == "ready" then ready = true end end
+check(ready, "millennium.ready() called")
+
+if failures > 0 then os.exit(1) end
+print("BACKEND_OK " .. mode)
+"""
+
+
+def _lz4_block_decompress(src: bytes) -> bytes:
+    size = struct.unpack_from("<I", src, 0)[0]
+    ip, end, out = 4, len(src), bytearray()
+    while ip < end:
+        token = src[ip]
+        ip += 1
+        lit = token >> 4
+        if lit == 15:
+            while True:
+                b = src[ip]
+                ip += 1
+                lit += b
+                if b != 255:
+                    break
+        out += src[ip:ip + lit]
+        ip += lit
+        if ip >= end:
+            break
+        offset = src[ip] | (src[ip + 1] << 8)
+        ip += 2
+        match = (token & 15) + 4
+        if (token & 15) == 15:
+            while True:
+                b = src[ip]
+                ip += 1
+                match += b
+                if b != 255:
+                    break
+        start = len(out) - offset
+        for i in range(match):
+            out.append(out[start + i])
+    if len(out) != size:
+        raise ValueError("LZ4 size mismatch")
+    return bytes(out)
+
+
+def extract_star_files(path: pathlib.Path) -> dict[str, bytes]:
+    """Return the backend/frontend files packed in a Starlight v2 .star (xor + parity + LZ4)."""
+    data = path.read_bytes()
+    base = 4 + struct.unpack_from("<I", data, 0)[0]
+    if data[base:base + 4] != b"STAR":
+        raise ValueError("not a .star package")
+    count = data[base + 6]
+    table = base + 12
+    files: dict[str, bytes] = {}
+    for i in range(count):
+        entry = table + i * 256
+        section_id, flags = data[entry], data[entry + 1]
+        offset, length = struct.unpack_from("<QQ", data, entry + 8)
+        raw = data[base + offset:base + offset + length]
+        if flags & 0x40:
+            raw = bytes(((c ^ 0x4D) ^ (j % 256)) for j, c in enumerate(raw))
+        chunks, pos = [], 0
+        while pos < len(raw):
+            end = min(pos + 64, len(raw) - 12)
+            chunks.append(raw[pos:end])
+            pos = end + 12
+        section = b"".join(chunks)
+        if flags & 0x80:
+            section = _lz4_block_decompress(section)
+        if section_id not in (2, 3, 4):
+            continue
+        n = struct.unpack_from("<I", section, 0)[0]
+        p = 4
+        for _ in range(n):
+            name_len, data_len = struct.unpack_from("<HI", section, p)
+            p += 6
+            name = section[p:p + name_len].decode("utf-8")
+            files[name] = section[p + name_len:p + name_len + data_len]
+            p += name_len + data_len
+    return files
+
+
+class TestMillenniumBackendRuntime(unittest.TestCase):
+    """Load the Lua backend against a stub of Millennium's runtime, which has no 'cjson' module."""
+
+    def _run_backend(self, backend: pathlib.Path, mode: str) -> subprocess.CompletedProcess:
+        with tempfile.TemporaryDirectory() as tmp:
+            harness = pathlib.Path(tmp) / "harness.lua"
+            harness.write_text(MILLENNIUM_BACKEND_HARNESS, encoding="utf-8")
+            state = pathlib.Path(tmp) / "state"
+            env = dict(os.environ, XDG_STATE_HOME=str(state), HOME=tmp)
+            return subprocess.run(
+                ["lua", str(harness), str(backend), mode, str(state)],
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+
+    def _check_backend(self, backend: pathlib.Path) -> None:
+        for mode in ("json", "cjson", "none"):
+            with self.subTest(mode=mode):
+                res = self._run_backend(backend, mode)
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                self.assertNotIn("LOAD_FAILED", res.stderr)
+                self.assertIn(f"BACKEND_OK {mode}", res.stdout)
+
+    def test_backend_source_loads_without_cjson(self) -> None:
+        if not shutil.which("lua"):
+            self.skipTest("lua not available")
+        self._check_backend(REPO_ROOT / "plugin" / "backend" / "main.lua")
+
+    def test_packed_star_backend_loads_without_cjson_and_matches_source(self) -> None:
+        if not shutil.which("lua"):
+            self.skipTest("lua not available")
+        packed = extract_star_files(PLUGIN_STAR)
+        self.assertIn("backend/main.lua", packed)
+        source = (REPO_ROOT / "plugin" / "backend" / "main.lua").read_bytes()
+        self.assertEqual(packed["backend/main.lua"], source, "packaged .star backend is stale; rebuild it with starlight")
+        with tempfile.TemporaryDirectory() as tmp:
+            backend = pathlib.Path(tmp) / "main.lua"
+            backend.write_bytes(packed["backend/main.lua"])
+            self._check_backend(backend)
 
 
 if __name__ == "__main__":

@@ -1,7 +1,188 @@
 local logger     = require("logger")
 local millennium = require("millennium")
 local fs         = require("fs")
-local cjson      = require("cjson")
+-- Millennium's Lua backend registers lua-cjson under the name "json"; "cjson" is not
+-- provided (requiring it aborts plugin startup). Accept "cjson" only as a fallback,
+-- and if neither module loads, use the built-in codec below so the plugin still starts.
+local json
+do
+    local ok, mod = pcall(require, "json")
+    if not ok or type(mod) ~= "table" then
+        ok, mod = pcall(require, "cjson")
+    end
+    if ok and type(mod) == "table" and type(mod.encode) == "function" and type(mod.decode) == "function" then
+        json = mod
+    end
+end
+
+-- Minimal JSON codec for the crash-backup file, used only when no JSON module is available.
+local fallback_json = {}
+
+local function json_escape(str)
+    return (str:gsub('[%c"\\]', function(c)
+        if c == '"' then return '\\"' end
+        if c == '\\' then return '\\\\' end
+        if c == '\n' then return '\\n' end
+        if c == '\r' then return '\\r' end
+        if c == '\t' then return '\\t' end
+        if c == '\b' then return '\\b' end
+        if c == '\f' then return '\\f' end
+        return string.format('\\u%04x', string.byte(c))
+    end))
+end
+
+local function encode_value(value)
+    local t = type(value)
+    if t == "string" then
+        return '"' .. json_escape(value) .. '"'
+    elseif t == "number" then
+        if value ~= value or value == math.huge or value == -math.huge then
+            error("cannot encode non-finite number")
+        end
+        if math.type and math.type(value) == "integer" then
+            return string.format("%d", value)
+        end
+        return string.format("%.17g", value)
+    elseif t == "boolean" then
+        return tostring(value)
+    elseif t == "nil" then
+        return "null"
+    elseif t == "table" then
+        local n = #value
+        local count = 0
+        for _ in pairs(value) do count = count + 1 end
+        local parts = {}
+        if n > 0 and n == count then
+            for i = 1, n do parts[i] = encode_value(value[i]) end
+            return "[" .. table.concat(parts, ",") .. "]"
+        end
+        for k, v in pairs(value) do
+            parts[#parts + 1] = '"' .. json_escape(tostring(k)) .. '":' .. encode_value(v)
+        end
+        table.sort(parts)
+        return "{" .. table.concat(parts, ",") .. "}"
+    end
+    error("cannot encode value of type " .. t)
+end
+
+function fallback_json.encode(value)
+    return encode_value(value)
+end
+
+local escapes = { ['"'] = '"', ['\\'] = '\\', ['/'] = '/', b = '\b', f = '\f', n = '\n', r = '\r', t = '\t' }
+
+local function utf8_char(cp)
+    if cp < 0x80 then
+        return string.char(cp)
+    elseif cp < 0x800 then
+        return string.char(0xC0 + math.floor(cp / 64), 0x80 + cp % 64)
+    elseif cp < 0x10000 then
+        return string.char(0xE0 + math.floor(cp / 4096), 0x80 + math.floor(cp / 64) % 64, 0x80 + cp % 64)
+    end
+    return string.char(0xF0 + math.floor(cp / 262144), 0x80 + math.floor(cp / 4096) % 64, 0x80 + math.floor(cp / 64) % 64, 0x80 + cp % 64)
+end
+
+local function decode_string(s, i)
+    -- s:sub(i, i) is the opening quote
+    local out, j = {}, i + 1
+    while true do
+        local c = s:sub(j, j)
+        if c == "" then error("unterminated string") end
+        if c == '"' then return table.concat(out), j + 1 end
+        if c == "\\" then
+            local e = s:sub(j + 1, j + 1)
+            if e == "u" then
+                local hex = s:sub(j + 2, j + 5)
+                if not hex:match("^%x%x%x%x$") then error("bad \\u escape") end
+                local cp = tonumber(hex, 16)
+                j = j + 6
+                if cp >= 0xD800 and cp <= 0xDBFF and s:sub(j, j + 1) == "\\u" then
+                    local hex2 = s:sub(j + 2, j + 5)
+                    local lo = hex2:match("^%x%x%x%x$") and tonumber(hex2, 16) or nil
+                    if lo and lo >= 0xDC00 and lo <= 0xDFFF then
+                        cp = 0x10000 + (cp - 0xD800) * 1024 + (lo - 0xDC00)
+                        j = j + 6
+                    end
+                end
+                out[#out + 1] = utf8_char(cp)
+            elseif escapes[e] then
+                out[#out + 1] = escapes[e]
+                j = j + 2
+            else
+                error("bad escape")
+            end
+        else
+            out[#out + 1] = c
+            j = j + 1
+        end
+    end
+end
+
+local decode_value
+
+local function skip_ws(s, i)
+    local _, j = s:find("^[ \t\r\n]*", i)
+    return (j or i - 1) + 1
+end
+
+local function decode_table(s, i, is_array)
+    local result = {}
+    i = skip_ws(s, i + 1)
+    local close = is_array and "]" or "}"
+    if s:sub(i, i) == close then return result, i + 1 end
+    local index = 1
+    while true do
+        local key
+        if is_array then
+            key = index
+            index = index + 1
+        else
+            if s:sub(i, i) ~= '"' then error("expected object key") end
+            key, i = decode_string(s, i)
+            i = skip_ws(s, i)
+            if s:sub(i, i) ~= ":" then error("expected ':'") end
+            i = skip_ws(s, i + 1)
+        end
+        result[key], i = decode_value(s, i)
+        i = skip_ws(s, i)
+        local c = s:sub(i, i)
+        if c == close then return result, i + 1 end
+        if c ~= "," then error("expected ',' or closing bracket") end
+        i = skip_ws(s, i + 1)
+    end
+end
+
+decode_value = function(s, i)
+    local c = s:sub(i, i)
+    if c == '"' then return decode_string(s, i) end
+    if c == "{" then return decode_table(s, i, false) end
+    if c == "[" then return decode_table(s, i, true) end
+    if s:sub(i, i + 3) == "true" then return true, i + 4 end
+    if s:sub(i, i + 4) == "false" then return false, i + 5 end
+    if s:sub(i, i + 3) == "null" then return nil, i + 4 end
+    local num = s:match("^%-?%d+%.?%d*[eE]?[%+%-]?%d*", i)
+    if num and num ~= "" and num ~= "-" then
+        local n = tonumber(num)
+        if n then
+            if math.tointeger then n = math.tointeger(n) or n end
+            return n, i + #num
+        end
+    end
+    error("unexpected character at position " .. i)
+end
+
+function fallback_json.decode(str)
+    if type(str) ~= "string" then error("expected string") end
+    local i = skip_ws(str, 1)
+    local value, j = decode_value(str, i)
+    j = skip_ws(str, j)
+    if j <= #str then error("trailing data") end
+    return value
+end
+
+if not json then
+    json = fallback_json
+end
 
 local function resolve_wrapper()
     local candidates = {}
@@ -51,7 +232,7 @@ local function read_backups()
     if not raw or raw == "" then
         return {}
     end
-    local ok, decoded = pcall(cjson.decode, raw)
+    local ok, decoded = pcall(json.decode, raw)
     if not ok or type(decoded) ~= "table" then
         return {}
     end
@@ -77,7 +258,7 @@ local function write_backups(backups)
         logger:warn("Failed to open hook backup state file: " .. tmp)
         return false
     end
-    local ok, encoded = pcall(cjson.encode, backups)
+    local ok, encoded = pcall(json.encode, backups)
     if not ok then
         fh:close()
         pcall(fs.remove, tmp)
