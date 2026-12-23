@@ -1,0 +1,495 @@
+#!/usr/bin/env bash
+# ─────────────────────────────────────────────────────────────────── steam-launch-commander ──
+# Steam launch wrapper, CLI, and settings panel.
+#
+# As a Steam launch option (the Millennium plugin adds this by full path):
+#   steam-launch-commander %command%
+#
+# Per-game settings: ~/.config/steam-commander/<appid>, bash arrays, e.g.
+#   vars=(PROTON_ENABLE_WAYLAND=1)        environment variables
+#   prefix=(gamemoderun mangohud)         wrappers run in front of the game
+#   args=(--skip-launcher)                extra arguments passed to the game
+#   custom='/path/to/wrapper %command%'   optional custom command (%command% = the game)
+#
+# Global settings: ~/.config/steam-commander/settings
+#   enable_all=true                       apply to every game unless listed in exceptions
+#   exceptions=(123 456)                  app ids flipped away from the global default
+# ────────────────────────────────────────────────────────────────────────────────────── paths ──
+conf_dir="${SLC_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/steam-commander}"
+state_dir="${XDG_STATE_HOME:-$HOME/.local/state}"
+log="$state_dir/steam-commander.log"
+last_log="$state_dir/steam-launch-commander/last-launch.log"
+settings_file="$conf_dir/settings"
+version="0.1.0"
+
+die() { printf '%s\n' "$*" >&2; exit 1; }
+
+# ────────────────────────────────────────────────────────────────────────────── global state ──
+enable_all=true
+exceptions=()
+load_settings() {
+  enable_all=true
+  exceptions=()
+  # shellcheck disable=SC1090
+  [[ -f $settings_file ]] && source "$settings_file"
+  case "${enable_all,,}" in
+    false|no|off|0) enable_all=false ;;
+    *) enable_all=true ;;
+  esac
+  return 0
+}
+
+is_exception() {
+  local e
+  for e in "${exceptions[@]}"; do [[ $e == "$1" ]] && return 0; done
+  return 1
+}
+
+# enabled = global default, flipped for ids listed in exceptions
+game_enabled() {
+  if is_exception "$1"; then
+    [[ $enable_all == true ]] && return 1 || return 0
+  fi
+  [[ $enable_all == true ]]
+}
+
+save_settings() {
+  mkdir -p "$conf_dir"
+  local tmp="$settings_file.tmp.$$"
+  {
+    printf '# Steam Launch Commander global settings\n'
+    printf 'enable_all=%s\n' "$enable_all"
+    printf 'exceptions=('
+    local e first=1
+    for e in "${exceptions[@]}"; do
+      (( first )) || printf ' '
+      printf '%q' "$e"
+      first=0
+    done
+    printf ')\n'
+  } > "$tmp" && mv "$tmp" "$settings_file"
+}
+
+# ──────────────────────────────────────────────────────────────────────────── per-game files ──
+vars=() prefix=() args=() custom=()
+load_game() {
+  vars=() prefix=() args=() custom=()
+  game_file="$conf_dir/$1"
+  game_file_exists=no
+  if [[ -n $1 && -f $game_file ]]; then
+    game_file_exists=yes
+    # shellcheck disable=SC1090
+    source "$game_file"
+  fi
+  # custom may be written as a string or as an array
+  if [[ $(declare -p custom 2>/dev/null) != "declare -a"* ]]; then
+    local s="${custom:-}"
+    custom=()
+    [[ -n $s ]] && read -r -a custom <<< "$s"
+  fi
+  return 0
+}
+
+quote_words() {
+  local w out=""
+  for w in "$@"; do
+    [[ -n $out ]] && out+=" "
+    out+="$(printf '%q' "$w")"
+  done
+  printf '%s' "$out"
+}
+
+# splits the custom command around %command%; without %command% it goes in front of the game
+custom_before=() custom_after=()
+split_custom() {
+  custom_before=() custom_after=()
+  local w seen=0
+  for w in "${custom[@]}"; do
+    if [[ $w == "%command%" ]]; then seen=1; continue; fi
+    if (( seen )); then custom_after+=("$w"); else custom_before+=("$w"); fi
+  done
+}
+
+# fills final_cmd with the command that will run for app id $1 and steam command "${:2}"
+final_cmd=() applied=no game_file="" game_file_exists=no
+build_command() {
+  local id="$1"; shift
+  final_cmd=()
+  applied=no
+  load_settings
+  load_game "$id"
+  if [[ -n ${STEAM_LAUNCH_COMMANDER_ACTIVE:-} ]] || { [[ -n $id ]] && ! game_enabled "$id"; }; then
+    final_cmd=("$@")
+    return 0
+  fi
+  if [[ $game_file_exists == no ]]; then
+    final_cmd=("$@")
+    return 0
+  fi
+  split_custom
+  applied=yes
+  local first_tok=""
+  if (( ${#prefix[@]} )); then
+    first_tok="${prefix[0]}"
+  elif (( ${#custom_before[@]} )); then
+    first_tok="${custom_before[0]}"
+  fi
+  if (( ${#vars[@]} )) || [[ $first_tok =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; then
+    final_cmd+=(env "${vars[@]}")
+  fi
+  final_cmd+=("${prefix[@]}" "${custom_before[@]}" "$@" "${custom_after[@]}" "${args[@]}")
+}
+
+resolve_id_from_env() {
+  local id="${SteamAppId:-$SteamGameId}" a
+  if [[ -z $id || $id == 0 ]]; then
+    for a in "$@"; do [[ $a == AppId=* ]] && { id="${a#AppId=}"; break; }; done
+  fi
+  [[ $id == 0 ]] && id=""
+  printf '%s' "$id"
+}
+
+# ──────────────────────────────────────────────────────────────────────────── steam library ──
+steam_roots() {
+  local r
+  if [[ -n ${SLC_STEAM_ROOT:-} ]]; then printf '%s\n' "$SLC_STEAM_ROOT"; return; fi
+  for r in "$HOME/.steam/steam" "$HOME/.steam/root" "$HOME/.local/share/Steam" \
+           "$HOME/.var/app/com.valvesoftware.Steam/.local/share/Steam"; do
+    [[ -d $r/steamapps ]] && printf '%s\n' "$r"
+  done
+}
+
+# prints "appid<TAB>name" for every installed game, sorted by name
+list_games() {
+  local root
+  {
+    while IFS= read -r root; do
+      {
+        printf '%s\n' "$root"
+        [[ -f $root/steamapps/libraryfolders.vdf ]] &&
+          sed -n 's/^[[:space:]]*"path"[[:space:]]*"\(.*\)".*/\1/p' "$root/steamapps/libraryfolders.vdf"
+      } | while IFS= read -r lib; do
+        local acf id name
+        lib="${lib//\\/\\}"
+        for acf in "$lib"/steamapps/appmanifest_*.acf; do
+          [[ -f $acf ]] || continue
+          id="$(sed -n 's/^[[:space:]]*"appid"[[:space:]]*"\([0-9]*\)".*/\1/p' "$acf" | head -n1)"
+          name="$(sed -n 's/^[[:space:]]*"name"[[:space:]]*"\(.*\)"[[:space:]]*$/\1/p' "$acf" | head -n1)"
+          [[ -n $id ]] && printf '%s\t%s\n' "$id" "${name:-$id}"
+        done
+      done
+    done < <(steam_roots)
+  } | sort -u -k1,1 | sort -f -t$'\t' -k2,2
+}
+
+game_name() {
+  local id="$1" gid name
+  while IFS=$'\t' read -r gid name; do
+    [[ $gid == "$id" ]] && { printf '%s' "$name"; return; }
+  done < <(list_games)
+  if [[ -f $conf_dir/$id ]]; then
+    name="$(head -n1 "$conf_dir/$id")"
+    [[ $name == \#* ]] && { printf '%s' "${name#\# }"; return; }
+  fi
+  printf '%s' ""
+}
+
+# turns a name or app id into an app id
+resolve_game() {
+  local q="$1" gid name
+  if [[ $q =~ ^[0-9]+$ ]]; then printf '%s' "$q"; return 0; fi
+  while IFS=$'\t' read -r gid name; do
+    [[ ${name,,} == "${q,,}" ]] && { printf '%s' "$gid"; return 0; }
+  done < <(list_games)
+  return 1
+}
+
+# ───────────────────────────────────────────────────────────────────────────────────── launch ──
+run_wrapper() {
+  (( $# )) || die "usage: steam-launch-commander %command%"
+  local id enabled_text
+  id="$(resolve_id_from_env "$@")"
+  build_command "$id" "$@"
+
+  mkdir -p "${log%/*}"
+  printf '%s  %s  %s\n' "$(date '+%F %T')" "${id:-?}" "${vars[*]} ${prefix[*]} $* ${args[*]}" >> "$log"
+  tail -n 500 "$log" > "$log.tmp" && mv "$log.tmp" "$log"
+
+  if [[ -n $id ]]; then
+    game_enabled "$id" && enabled_text=yes || enabled_text=no
+  else
+    [[ $enable_all == true ]] && enabled_text=yes || enabled_text=no
+  fi
+  [[ -n ${STEAM_LAUNCH_COMMANDER_ACTIVE:-} ]] && enabled_text="$enabled_text (already wrapped)"
+  export STEAM_LAUNCH_COMMANDER_ACTIVE=1
+
+  local started status
+  started="$(date '+%F %T')"
+  "${final_cmd[@]}"
+  status=$?
+
+  mkdir -p "${last_log%/*}"
+  {
+    printf 'time: %s\n' "$started"
+    printf 'appid: %s\n' "${id:-unknown}"
+    printf 'enabled: %s\n' "$enabled_text"
+    printf 'config: %s (%s)\n' "${game_file:-none}" "$([[ $game_file_exists == yes ]] && echo present || echo missing)"
+    printf 'applied: %s\n' "$applied"
+    printf 'vars: %s\n' "$(quote_words "${vars[@]}")"
+    printf 'prefix: %s\n' "$(quote_words "${prefix[@]}")"
+    printf 'args: %s\n' "$(quote_words "${args[@]}")"
+    printf 'custom: %s\n' "$(quote_words "${custom[@]}")"
+    printf 'steam_command: %s\n' "$(quote_words "$@")"
+    printf 'command: %s\n' "$(quote_words "${final_cmd[@]}")"
+    printf 'exit: %s\n' "$status"
+  } > "$last_log.tmp.$$" && mv "$last_log.tmp.$$" "$last_log"
+  exit "$status"
+}
+
+# ──────────────────────────────────────────────────────────────────────────────────────── cli ──
+need_game() {
+  local id
+  id="$(resolve_game "$1")" || die "unknown game: $1"
+  printf '%s' "$id"
+}
+
+print_game_status() {
+  local id="$1"; shift
+  local cmd=("$@")
+  (( ${#cmd[@]} )) || cmd=("%command%")
+  build_command "$id" "${cmd[@]}"
+  printf 'appid: %s\n' "$id"
+  local name; name="$(game_name "$id")"
+  [[ -n $name ]] && printf 'name: %s\n' "$name"
+  printf 'enabled: %s\n' "$(game_enabled "$id" && echo yes || echo no)"
+  printf 'config: %s (%s)\n' "$game_file" "$([[ $game_file_exists == yes ]] && echo present || echo missing)"
+  printf 'command: %s\n' "$(quote_words "${final_cmd[@]}")"
+}
+
+cmd_status() {
+  if (( $# == 0 )); then
+    load_settings
+    local total
+    total="$(list_games | grep -c .)"
+    printf 'enable_all: %s\n' "$([[ $enable_all == true ]] && echo yes || echo no)"
+    printf 'exceptions: %s\n' "${#exceptions[@]}"
+    printf 'installed_games: %s\n' "$total"
+    printf 'config_dir: %s\n' "$conf_dir"
+    printf 'last_launch: %s\n' "$([[ -f $last_log ]] && sed -n 's/^time: //p' "$last_log" || echo none)"
+    return 0
+  fi
+  local g="$1"; shift
+  [[ ${1:-} == -- ]] && shift
+  print_game_status "$(need_game "$g")" "$@"
+}
+
+cmd_dry_run() {
+  (( $# )) || die "usage: steam-launch-commander dry-run <game> [-- <command>...]"
+  local g="$1"; shift
+  [[ ${1:-} == -- ]] && shift
+  local id; id="$(need_game "$g")"
+  local cmd=("$@")
+  (( ${#cmd[@]} )) || cmd=("%command%")
+  build_command "$id" "${cmd[@]}"
+  printf 'appid: %s\n' "$id"
+  printf 'enabled: %s\n' "$(game_enabled "$id" && echo yes || echo no)"
+  printf 'command: %s\n' "$(quote_words "${final_cmd[@]}")"
+}
+
+cmd_log() {
+  if [[ -f $last_log ]]; then cat "$last_log"; else printf 'last launch: none\n'; fi
+}
+
+cmd_list() {
+  load_settings
+  printf 'enable_all: %s\n' "$([[ $enable_all == true ]] && echo yes || echo no)"
+  local id name
+  while IFS=$'\t' read -r id name; do
+    [[ -n $id ]] || continue
+    printf '%s\t%s\t%s\n' "$(game_enabled "$id" && echo on || echo off)" "$id" "$name"
+  done < <(list_games)
+}
+
+# writes one key in a per-game file, keeping every other line
+write_game_key() {
+  local id="$1" key="$2" value="$3" file="$conf_dir/$1" tmp line written=0
+  mkdir -p "$conf_dir"
+  tmp="$file.tmp.$$"
+  : > "$tmp"
+  if [[ -f $file ]]; then
+    while IFS= read -r line || [[ -n $line ]]; do
+      if [[ $line =~ ^[[:space:]]*"$key"= ]]; then
+        (( written )) || printf '%s\n' "$value" >> "$tmp"
+        written=1
+      else
+        printf '%s\n' "$line" >> "$tmp"
+      fi
+    done < "$file"
+  fi
+  (( written )) || printf '%s\n' "$value" >> "$tmp"
+  mv "$tmp" "$file"
+}
+
+remove_game_key() {
+  local id="$1" key="$2" file="$conf_dir/$1" tmp line
+  [[ -f $file ]] || return 0
+  tmp="$file.tmp.$$"
+  : > "$tmp"
+  while IFS= read -r line || [[ -n $line ]]; do
+    [[ $line =~ ^[[:space:]]*"$key"= ]] || printf '%s\n' "$line" >> "$tmp"
+  done < "$file"
+  mv "$tmp" "$file"
+}
+
+array_literal() {
+  local key="$1"; shift
+  local out="$key=(" w first=1
+  for w in "$@"; do
+    (( first )) || out+=" "
+    out+="$(printf '%q' "$w")"
+    first=0
+  done
+  printf '%s)' "$out"
+}
+
+set_exception() {
+  local id="$1" want="$2" e new=()
+  load_settings
+  for e in "${exceptions[@]}"; do [[ $e == "$id" ]] || new+=("$e"); done
+  exceptions=("${new[@]}")
+  if [[ $enable_all == true && $want == off ]] || [[ $enable_all == false && $want == on ]]; then
+    exceptions+=("$id")
+  fi
+  save_settings
+}
+
+cmd_set() {
+  (( $# >= 2 )) || die "usage: steam-launch-commander set enable-all on|off | set <game> <key> [value]"
+  if [[ $1 == enable-all || $1 == --enable-all ]]; then
+    load_settings
+    case "${2,,}" in
+      on|true|yes) enable_all=true ;;
+      off|false|no) enable_all=false ;;
+      *) die "enable-all must be on or off" ;;
+    esac
+    save_settings
+    printf 'enable_all: %s\n' "$([[ $enable_all == true ]] && echo yes || echo no)"
+    return 0
+  fi
+  local id; id="$(need_game "$1")"
+  local key="$2"; shift 2
+  case "$key" in
+    enabled)
+      case "${1,,}" in
+        on|true|yes) set_exception "$id" on ;;
+        off|false|no) set_exception "$id" off ;;
+        *) die "enabled must be on or off" ;;
+      esac ;;
+    vars|prefix|args)
+      if (( $# == 0 )) || [[ $1 == --clear ]]; then
+        write_game_key "$id" "$key" "$key=()"
+      else
+        [[ $1 == -- ]] && shift
+        local words=()
+        if (( $# == 1 )); then read -r -a words <<< "$1"; else words=("$@"); fi
+        write_game_key "$id" "$key" "$(array_literal "$key" "${words[@]}")"
+      fi ;;
+    custom)
+      if (( $# == 0 )) || [[ $1 == --clear ]]; then
+        remove_game_key "$id" custom
+      else
+        local cwords=()
+        mapfile -d '' -t cwords < <(python3 -c 'import shlex,sys; sys.stdout.write("".join(w + "\0" for w in shlex.split(sys.argv[1])))' "$*")
+        write_game_key "$id" custom "$(array_literal custom "${cwords[@]}")"
+      fi ;;
+    *) die "unknown key: $key (use enabled, vars, prefix, args, or custom)" ;;
+  esac
+  print_game_status "$id"
+}
+
+# export/import: one tar file holding settings and every per-game file
+cmd_export() {
+  local out="${1:-steam-launch-commander-settings.tar}"
+  mkdir -p "$conf_dir"
+  local files=() f
+  [[ -f $settings_file ]] && files+=(settings)
+  for f in "$conf_dir"/* "$conf_dir"/.[!.]*; do
+    [[ -f $f ]] || continue
+    [[ ${f##*/} == settings ]] && continue
+    files+=("${f##*/}")
+  done
+  if (( ${#files[@]} )); then
+    tar -cf "$out" -C "$conf_dir" "${files[@]}" || die "export failed"
+  else
+    tar -cf "$out" -T /dev/null || die "export failed"
+  fi
+  printf 'exported: %s (%s files)\n' "$out" "${#files[@]}"
+}
+
+cmd_import() {
+  (( $# )) || die "usage: steam-launch-commander import <file>"
+  [[ -f $1 ]] || die "no such file: $1"
+  tar -tf "$1" > /dev/null 2>&1 || die "not a settings export: $1"
+  local entry
+  while IFS= read -r entry; do
+    if [[ $entry == */* || $entry == /* ]]; then die "unexpected path in export: $entry"; fi
+  done < <(tar -tf "$1")
+  mkdir -p "$conf_dir"
+  local backup="$state_dir/steam-launch-commander/before-import.tar"
+  mkdir -p "${backup%/*}"
+  cmd_export "$backup" > /dev/null
+  local f
+  for f in "$conf_dir"/* "$conf_dir"/.[!.]*; do [[ -f $f ]] && rm -f "$f"; done
+  tar -xf "$1" -C "$conf_dir" --no-same-owner || die "import failed"
+  printf 'imported: %s\nbackup: %s\n' "$1" "$backup"
+}
+
+cmd_panel() {
+  local port="${1:-${SLC_PANEL_PORT:-8765}}"
+  command -v python3 > /dev/null || die "python3 is required for the settings panel"
+  local self dir
+  self="$(readlink -f "${BASH_SOURCE[0]}")"
+  dir="$(dirname "$self")"
+  [[ -f $dir/slc_panel.py ]] || dir="$(dirname "$dir")/panel"
+  [[ -f $dir/slc_panel.py ]] || dir="${XDG_DATA_HOME:-$HOME/.local/share}/steam-launch-commander"
+  [[ -f $dir/slc_panel.py ]] || die "settings panel files are missing (slc_panel.py)"
+  SLC_SELF="$self" exec python3 "$dir/slc_panel.py" "$port"
+}
+
+cmd_help() {
+  cat <<EOF
+steam-launch-commander $version
+
+launch (Steam launch option):  steam-launch-commander %command%
+
+  status                            global state
+  status <game> [-- <command>...]   app id, enabled, config file, command that will run
+  dry-run <game> [-- <command>...]  show the command without launching
+  log                               last launch: settings applied, final command, exit status
+  list                              installed games by name, with on/off
+  set enable-all on|off
+  set <game> enabled on|off
+  set <game> vars|prefix|args <words...>   (or --clear)
+  set <game> custom '<command>'            (%command% = the game; or --clear)
+  export [file]                     save all settings as one tar file
+  import <file>                     restore settings from an export
+  panel [port]                      start the optional settings panel (default port 8765)
+
+<game> is an app id or an installed game's name.
+EOF
+}
+
+case "${1:-}" in
+  status) shift; cmd_status "$@" ;;
+  dry-run) shift; cmd_dry_run "$@" ;;
+  log|last-launch) shift; cmd_log "$@" ;;
+  list) shift; cmd_list "$@" ;;
+  set) shift; cmd_set "$@" ;;
+  export) shift; cmd_export "$@" ;;
+  import) shift; cmd_import "$@" ;;
+  panel) shift; cmd_panel "$@" ;;
+  -h|--help|help) cmd_help ;;
+  --version) printf '%s\n' "$version" ;;
+  "") cmd_help; exit 1 ;;
+  *) run_wrapper "$@" ;;
+esac
