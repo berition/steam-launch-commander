@@ -634,6 +634,69 @@ console.log('HOOK_OK');
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertIn("HOOK_OK", res.stdout)
 
+    def test_crash_recovery_treats_empty_object_backups_as_none(self) -> None:
+        """Millennium serializes an empty Lua table as {}, which the frontend receives as-is."""
+        if not shutil.which("node"):
+            self.skipTest("node not available")
+        script = f"""
+import assert from 'node:assert/strict';
+import {{ LaunchHookController }} from '{(REPO_ROOT / "plugin" / "frontend" / "launch_options.ts").as_uri()}';
+
+const bin = '/home/user/.local/bin/steam-launch-commander';
+const stored = new Map([[526870, bin + ' %command% -dx12'], [1091500, bin + ' %command%']]);
+const cleared = [];
+let listResult = {{}};
+const ctrl = new LaunchHookController({{
+  wrapperPath: bin,
+  getCachedLaunchOptions: (id) => stored.has(id) ? stored.get(id) : null,
+  requestAppDetails: () => () => {{}},
+  isShortcut: () => false,
+  setLaunchOptions: (id, opts) => {{ stored.set(id, opts); }},
+  saveBackup: () => {{}},
+  clearBackup: (id) => {{ cleared.push(id); }},
+  listBackups: async () => listResult,
+  setTimeoutFn: () => 1,
+  clearTimeoutFn: () => {{}},
+}});
+
+// Empty JSON object (no crash-backup file): treated as no backups, no throw.
+assert.equal(await ctrl.restoreCrashBackups(), 0);
+assert.equal(stored.get(526870), bin + ' %command% -dx12');
+assert.deepEqual(cleared, []);
+
+// Other non-array results are also treated as no backups.
+for (const value of [null, undefined, 'x', 42]) {{
+  listResult = value;
+  assert.equal(await ctrl.restoreCrashBackups(), 0);
+}}
+
+// An empty array is fine too.
+listResult = [];
+assert.equal(await ctrl.restoreCrashBackups(), 0);
+
+// A real array still restores.
+listResult = [
+  {{ app_id: 526870, original_options: '-dx12', is_shortcut: false }},
+  {{ app_id: 1091500, original_options: '', is_shortcut: true }},
+];
+assert.equal(await ctrl.restoreCrashBackups(), 2);
+assert.equal(stored.get(526870), '-dx12');
+assert.equal(stored.get(1091500), '');
+assert.deepEqual(cleared, [526870, 1091500]);
+
+console.log('EMPTY_OBJECT_OK');
+"""
+        res = subprocess.run(["node", "--experimental-strip-types", "--input-type=module", "-e", script], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("EMPTY_OBJECT_OK", res.stdout)
+
+    def test_plugin_entry_returns_icon_for_settings_panel(self) -> None:
+        source = (REPO_ROOT / "plugin" / "frontend" / "index.tsx").read_text(encoding="utf-8")
+        self.assertRegex(source, r"\bicon:\s*null,")
+        packed = extract_star_files(PLUGIN_STAR).get("bundle.js", b"").decode("utf-8")
+        self.assertRegex(packed, r"\bicon:\s*null\b", "packaged .star frontend is stale; rebuild it with starlight")
+        self.assertIn("Array.isArray(backups)", packed, "packaged .star frontend is stale; rebuild it with starlight")
+
 
 MILLENNIUM_BACKEND_HARNESS = r"""-- Loads a plugin backend with a stub of Millennium's Lua runtime.
 -- args: <backend.lua> <mode: json|cjson|none> <state_dir>

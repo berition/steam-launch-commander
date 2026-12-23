@@ -140,13 +140,18 @@ export class LaunchHookController {
 
   async restoreCrashBackups(): Promise<number> {
     let restored = 0;
-    let backups: HookBackupRecord[] = [];
+    let backups: unknown;
     try {
       backups = await this.host.listBackups();
     } catch {
       return 0;
     }
-    for (const record of backups) {
+    // Millennium's Lua host serializes an empty Lua table as a JSON object {},
+    // so a start with no leftover backups arrives as a non-array. Treat that as none.
+    if (!Array.isArray(backups)) {
+      return 0;
+    }
+    for (const record of backups as HookBackupRecord[]) {
       const appId = Number(record?.app_id);
       if (!Number.isFinite(appId) || appId <= 0) continue;
       if (this.activeHooks.has(appId)) continue;

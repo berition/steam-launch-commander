@@ -284,6 +284,7 @@ export default definePlugin(() => {
 
   return {
     title: 'Steam Launch Commander',
+    icon: null,
     content: <PluginStatus />,
     onDismount() {
       teardownHook();
