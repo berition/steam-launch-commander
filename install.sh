@@ -282,4 +282,3 @@ printf 'installed wrapper: %s\n' "$bin_dest"
 printf 'installed panel:   %s\n' "$panel_dest"
 printf 'installed plugin:  %s\n' "$plugin_dest"
 printf 'enabled plugin:    %s in %s\n' "$plugin_id" "$millennium_config"
-printf '\nnote: Enable only one of this plugin or Global Launch Options, not both.\n'

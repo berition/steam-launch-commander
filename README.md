@@ -8,8 +8,6 @@ Standalone Steam launch wrapper, CLI, optional local settings panel, and an unli
 - **Unlisted Millennium plugin** (`plugin/`, packaged as a `.star` release file): applies `/full/path/to/steam-launch-commander %command%` when a game launches without requiring Steam to be closed, and restores the game's original Steam launch options afterward. It invokes the wrapper by full path because Steam's `PATH` may not include `~/.local/bin`.
 - **Optional settings panel** (`panel/slc_panel.py`): local web UI (`steam-launch-commander panel`) that lists installed Steam games by name, exposes the global default and per-title toggles, edits per-game options, and handles single-file import/export.
 
-Global Launch Options is an optional alternative if you already use it, not a dependency. **Enable only one** of this plugin or Global Launch Options — if both apply the wrapper, a game could receive it twice.
-
 ## Requirements
 
 - Linux with Bash, `tar`, and Python 3
