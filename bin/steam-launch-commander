@@ -128,7 +128,15 @@ build_command() {
   fi
   split_custom
   applied=yes
-  if (( ${#vars[@]} )); then final_cmd+=(env "${vars[@]}"); fi
+  local first_tok=""
+  if (( ${#prefix[@]} )); then
+    first_tok="${prefix[0]}"
+  elif (( ${#custom_before[@]} )); then
+    first_tok="${custom_before[0]}"
+  fi
+  if (( ${#vars[@]} )) || [[ $first_tok =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; then
+    final_cmd+=(env "${vars[@]}")
+  fi
   final_cmd+=("${prefix[@]}" "${custom_before[@]}" "$@" "${custom_after[@]}" "${args[@]}")
 }
 
@@ -207,8 +215,11 @@ run_wrapper() {
   printf '%s  %s  %s\n' "$(date '+%F %T')" "${id:-?}" "${vars[*]} ${prefix[*]} $* ${args[*]}" >> "$log"
   tail -n 500 "$log" > "$log.tmp" && mv "$log.tmp" "$log"
 
-  if [[ -n $id ]] && game_enabled "$id"; then enabled_text=yes; else enabled_text=no; fi
-  [[ -z $id ]] && enabled_text=yes
+  if [[ -n $id ]]; then
+    game_enabled "$id" && enabled_text=yes || enabled_text=no
+  else
+    [[ $enable_all == true ]] && enabled_text=yes || enabled_text=no
+  fi
   [[ -n ${STEAM_LAUNCH_COMMANDER_ACTIVE:-} ]] && enabled_text="$enabled_text (already wrapped)"
   export STEAM_LAUNCH_COMMANDER_ACTIVE=1
 

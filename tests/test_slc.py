@@ -110,6 +110,18 @@ class TestWrapperAndCLI(unittest.TestCase):
         self.assertIn("applied: yes", log.stdout)
         self.assertIn("exit: 7", log.stdout)
 
+    def test_custom_command_with_leading_env_var(self) -> None:
+        set_res = self.run_cli("set", "526870", "custom", "SLC_CUSTOM_VAR=ok %command% --custom-flag")
+        self.assertEqual(set_res.returncode, 0, set_res.stderr)
+
+        fake_game = self.tmp / "fake-custom.sh"
+        fake_game.write_text('#!/usr/bin/env bash\nprintf "CVAR=%s ARGS=%s\n" "$SLC_CUSTOM_VAR" "$*"\n', encoding="utf-8")
+        fake_game.chmod(0o755)
+
+        run_res = self.run_cli(str(fake_game), "AppId=526870", extra_env={"SteamAppId": "526870"})
+        self.assertEqual(run_res.returncode, 0, run_res.stderr)
+        self.assertEqual(run_res.stdout.strip(), "CVAR=ok ARGS=AppId=526870 --custom-flag")
+
     def test_no_config_launches_untouched_and_double_wrap_guard(self) -> None:
         res = self.run_cli("/bin/echo", "plain-launch", extra_env={"SteamAppId": "1091500"})
         self.assertEqual(res.returncode, 0)

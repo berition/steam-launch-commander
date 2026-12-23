@@ -40,7 +40,7 @@ By default, the installer places:
 
 ## How a game launches
 
-1. The Millennium plugin ensures the game's Steam launch options invoke `/home/<user>/.local/bin/steam-launch-commander %command%` (preserving any existing Steam launch options).
+1. The Millennium plugin updates the game's stored Steam launch options (via Steam's `SetAppLaunchOptions` / `SetShortcutLaunchOptions`) to invoke `/home/<user>/.local/bin/steam-launch-commander %command%`, preserving any existing Steam launch options and avoiding double-wrapping. Because Steam stores these launch options persistently, disabling or uninstalling the plugin later does not automatically strip the wrapper from games that already had it added.
 2. At launch, `steam-launch-commander` checks global settings (`~/.config/steam-commander/settings`) and the game's config file (`~/.config/steam-commander/<appid>`).
 3. If the game is disabled, or if it has no config file, the wrapper runs Steam's original command untouched.
 4. Otherwise, it applies `vars=(...)`, `prefix=(...)`, `custom`, and `args=(...)` and records the result in the last-launch log.
