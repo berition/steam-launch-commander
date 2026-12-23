@@ -18,7 +18,7 @@ import urllib.request
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 CLI_BIN = REPO_ROOT / "bin" / "steam-launch-commander"
 INSTALLER = REPO_ROOT / "install.sh"
-PLUGIN_STAR = REPO_ROOT / "plugin" / "artifacts" / "dev.psyberition.steam-launch-commander.star"
+PLUGIN_STAR = REPO_ROOT / "plugin" / "artifacts" / "dev.berition.steam-launch-commander.star"
 STARLIGHT_BIN = pathlib.Path("/workspace/slc-tools/starlight/package/binaries/starlight-linux-x64")
 
 sys.path.insert(0, str(REPO_ROOT / "panel"))
@@ -190,15 +190,33 @@ class TestSettingsPanel(unittest.TestCase):
         self.thread.join(timeout=2)
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def request(self, path: str, method: str = "GET", body: bytes | None = None, content_type: str = "application/json") -> tuple[int, bytes]:
-        req = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}", data=body, method=method)
+    def request(
+        self,
+        path: str,
+        method: str = "GET",
+        body: bytes | None = None,
+        content_type: str = "application/json",
+        origin: str | None = "__default__",
+        host_header: str | None = None,
+    ) -> tuple[int, bytes]:
+        import http.client
+
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        headers: dict[str, str] = {}
+        headers["Host"] = host_header if host_header is not None else f"127.0.0.1:{self.port}"
         if body is not None:
-            req.add_header("Content-Type", content_type)
+            headers["Content-Type"] = content_type
+        if origin == "__default__":
+            if method == "POST":
+                headers["Origin"] = f"http://{headers['Host']}"
+        elif origin is not None:
+            headers["Origin"] = origin
         try:
-            with urllib.request.urlopen(req) as resp:
-                return resp.status, resp.read()
-        except urllib.error.HTTPError as err:
-            return err.code, err.read()
+            conn.request(method, path, body=body, headers=headers)
+            resp = conn.getresponse()
+            return resp.status, resp.read()
+        finally:
+            conn.close()
 
     def test_panel_ui_and_api_workflow(self) -> None:
         # 1. HTML page renders game names (not app IDs) and has expected controls
@@ -269,6 +287,88 @@ class TestSettingsPanel(unittest.TestCase):
         self.assertTrue(imp_json["imported"])
         self.assertTrue(imp_json["state"]["enable_all"])
 
+    def test_panel_rejects_foreign_origin_and_host_and_accepts_panel_requests(self) -> None:
+        # Prepare a valid export archive to test /api/import rejection too
+        code, tar_bytes = self.request("/api/export")
+        self.assertEqual(code, 200)
+
+        # Foreign Origin on POST endpoints -> 403 and no state mutation
+        for foreign_origin in [
+            "https://evil.example",
+            "http://evil.example",
+            f"http://127.0.0.1:{self.port + 1}",
+            "null",
+            f"https://127.0.0.1:{self.port}",
+        ]:
+            code, _ = self.request(
+                "/api/enable-all",
+                method="POST",
+                body=json.dumps({"enabled": False}).encode("utf-8"),
+                origin=foreign_origin,
+            )
+            self.assertEqual(code, 403, f"expected 403 for Origin={foreign_origin}")
+
+        # Missing Origin on POST -> 403
+        code, _ = self.request(
+            "/api/games/526870",
+            method="POST",
+            body=json.dumps({"enabled": False}).encode("utf-8"),
+            origin=None,
+        )
+        self.assertEqual(code, 403)
+
+        # Foreign Origin on /api/import -> 403
+        code, _ = self.request(
+            "/api/import",
+            method="POST",
+            body=tar_bytes,
+            content_type="application/x-tar",
+            origin="https://evil.example",
+        )
+        self.assertEqual(code, 403)
+
+        # Foreign Host on POST and GET -> 403
+        code, _ = self.request(
+            "/api/enable-all",
+            method="POST",
+            body=json.dumps({"enabled": False}).encode("utf-8"),
+            host_header=f"evil.example:{self.port}",
+            origin=f"http://evil.example:{self.port}",
+        )
+        self.assertEqual(code, 403)
+
+        code, _ = self.request(
+            "/api/state",
+            method="GET",
+            host_header=f"evil.example:{self.port}",
+        )
+        self.assertEqual(code, 403)
+
+        # Mismatched Host vs Origin (localhost vs 127.0.0.1) -> 403
+        code, _ = self.request(
+            "/api/enable-all",
+            method="POST",
+            body=json.dumps({"enabled": False}).encode("utf-8"),
+            host_header=f"127.0.0.1:{self.port}",
+            origin=f"http://localhost:{self.port}",
+        )
+        self.assertEqual(code, 403)
+
+        # Confirm state was never mutated by any rejected request
+        state = json.loads(self.request("/api/state")[1])
+        self.assertTrue(state["enable_all"])
+
+        # Accepted panel requests with matching localhost Host and Origin -> 200
+        code, body = self.request(
+            "/api/enable-all",
+            method="POST",
+            body=json.dumps({"enabled": False}).encode("utf-8"),
+            host_header=f"localhost:{self.port}",
+            origin=f"http://localhost:{self.port}",
+        )
+        self.assertEqual(code, 200)
+        self.assertFalse(json.loads(body)["enable_all"])
+
 
 class TestInstaller(unittest.TestCase):
     def setUp(self) -> None:
@@ -336,12 +436,12 @@ class TestInstaller(unittest.TestCase):
         self.assertTrue((self.bin_dir / "steam-launch-commander").is_file())
         self.assertTrue(os.access(self.bin_dir / "steam-launch-commander", os.X_OK))
         self.assertTrue((self.data_dir / "slc_panel.py").is_file())
-        self.assertTrue((plugins_dir / "dev.psyberition.steam-launch-commander.star").is_file())
+        self.assertTrue((plugins_dir / "dev.berition.steam-launch-commander.star").is_file())
 
         parsed = json.loads(cfg.read_text(encoding="utf-8"))
         self.assertEqual(
             parsed["plugins"]["enabledPlugins"],
-            ["other.plugin", "dev.psyberition.steam-launch-commander"],
+            ["other.plugin", "dev.berition.steam-launch-commander"],
         )
 
         # Re-running does not duplicate plugin id
@@ -350,7 +450,7 @@ class TestInstaller(unittest.TestCase):
         parsed2 = json.loads(cfg.read_text(encoding="utf-8"))
         self.assertEqual(
             parsed2["plugins"]["enabledPlugins"],
-            ["other.plugin", "dev.psyberition.steam-launch-commander"],
+            ["other.plugin", "dev.berition.steam-launch-commander"],
         )
 
     def test_malformed_millennium_config_leaves_no_half_install(self) -> None:
@@ -359,6 +459,56 @@ class TestInstaller(unittest.TestCase):
         self.assertNotEqual(res.returncode, 0)
         self.assertFalse(self.bin_dir.exists())
         self.assertFalse(self.data_dir.exists())
+
+    def test_uninstall_removes_files_disables_plugin_and_strips_vdf(self) -> None:
+        cfg, plugins_dir = self._setup_millennium()
+        steam_root = self.tmp / "steam"
+        vdf_dir = steam_root / "userdata" / "12345" / "config"
+        vdf_dir.mkdir(parents=True, exist_ok=True)
+        vdf = vdf_dir / "localconfig.vdf"
+        vdf.write_text(
+            '"UserLocalConfigStore"\n'
+            '{\n'
+            '\t"526870"\n'
+            '\t{\n'
+            '\t\t"LaunchOptions"\t\t"/home/user/.local/bin/steam-launch-commander %command% -dx12"\n'
+            '\t}\n'
+            '\t"1091500"\n'
+            '\t{\n'
+            '\t\t"LaunchOptions"\t\t"/home/user/.local/bin/steam-launch-commander %command%"\n'
+            '\t}\n'
+            '\t"999"\n'
+            '\t{\n'
+            '\t\t"LaunchOptions"\t\t"MANGOHUD=1 %command%"\n'
+            '\t}\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        self.env["SLC_STEAM_ROOT"] = str(steam_root)
+
+        res = self.run_installer()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertTrue((plugins_dir / "dev.berition.steam-launch-commander.star").is_file())
+
+        dry = self.run_installer("--uninstall", "--dry-run")
+        self.assertEqual(dry.returncode, 0, dry.stderr)
+        self.assertIn("[dry-run] strip leftover wrapper entries", dry.stdout)
+        self.assertTrue((plugins_dir / "dev.berition.steam-launch-commander.star").is_file())
+
+        un = self.run_installer("--uninstall")
+        self.assertEqual(un.returncode, 0, un.stderr)
+        self.assertFalse((self.bin_dir / "steam-launch-commander").exists())
+        self.assertFalse((self.data_dir / "slc_panel.py").exists())
+        self.assertFalse((plugins_dir / "dev.berition.steam-launch-commander.star").exists())
+
+        parsed = json.loads(cfg.read_text(encoding="utf-8"))
+        self.assertEqual(parsed["plugins"]["enabledPlugins"], ["other.plugin"])
+
+        cleaned_vdf = vdf.read_text(encoding="utf-8")
+        self.assertNotIn("steam-launch-commander", cleaned_vdf)
+        self.assertIn('"LaunchOptions"\t\t"-dx12"', cleaned_vdf)
+        self.assertIn('"LaunchOptions"\t\t""', cleaned_vdf)
+        self.assertIn('"LaunchOptions"\t\t"MANGOHUD=1 %command%"', cleaned_vdf)
 
 
 class TestMillenniumPlugin(unittest.TestCase):
@@ -371,7 +521,7 @@ class TestMillenniumPlugin(unittest.TestCase):
                 text=True,
             )
             self.assertEqual(res.returncode, 0, res.stderr)
-            self.assertIn("dev.psyberition.steam-launch-commander", res.stdout)
+            self.assertIn("dev.berition.steam-launch-commander", res.stdout)
             self.assertIn("backend/main.lua", res.stdout)
             self.assertIn("bundle.js", res.stdout)
 
@@ -394,6 +544,94 @@ console.log('NODE_OK');
         res = subprocess.run(["node", "--experimental-strip-types", "--input-type=module", "-e", script], capture_output=True, text=True)
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertIn("NODE_OK", res.stdout)
+
+    def test_launch_hook_wrap_and_restore_lifecycle(self) -> None:
+        if not shutil.which("node"):
+            self.skipTest("node not available")
+        script = f"""
+import assert from 'node:assert/strict';
+import {{
+  LaunchHookController,
+  stripWrappedLaunchOptions,
+}} from '{(REPO_ROOT / "plugin" / "frontend" / "launch_options.ts").as_uri()}';
+
+const bin = '/home/user/.local/bin/steam-launch-commander';
+
+// stripWrappedLaunchOptions cases
+assert.equal(stripWrappedLaunchOptions(bin + ' %command%', bin), '');
+assert.equal(stripWrappedLaunchOptions(bin + ' %command% --windowed -novid', bin), '--windowed -novid');
+assert.equal(stripWrappedLaunchOptions('MANGOHUD=1 ' + bin + ' %command% --dx12', bin), 'MANGOHUD=1 %command% --dx12');
+assert.equal(stripWrappedLaunchOptions('"/home/my user/bin/steam-launch-commander" %command% -dx12', '/home/my user/bin/steam-launch-commander'), '-dx12');
+assert.equal(stripWrappedLaunchOptions('-novid', bin), '-novid');
+
+// Controller lifecycle
+const stored = new Map([[526870, '-dx12'], [1091500, ''], [777, bin + ' %command% --manual']]);
+const backups = new Map();
+const ctrl = new LaunchHookController({{
+  wrapperPath: bin,
+  getCachedLaunchOptions: (id) => stored.has(id) ? stored.get(id) : null,
+  requestAppDetails: () => () => {{}},
+  isShortcut: () => false,
+  setLaunchOptions: (id, opts) => {{ stored.set(id, opts); }},
+  saveBackup: (id, opts, sc) => {{ backups.set(id, {{ app_id: id, original_options: opts, is_shortcut: sc }}); }},
+  clearBackup: (id) => {{ backups.delete(id); }},
+  listBackups: async () => Array.from(backups.values()),
+  setTimeoutFn: () => 1,
+  clearTimeoutFn: () => {{}},
+}});
+
+// 1. Wrap on launch start, restore on GameActionEnd
+ctrl.onGameActionStart(10, 526870, 'LaunchApp');
+assert.equal(stored.get(526870), bin + ' %command% -dx12');
+assert.equal(backups.has(526870), true);
+ctrl.onGameActionEnd(10);
+assert.equal(stored.get(526870), '-dx12');
+assert.equal(backups.has(526870), false);
+
+// 2. Restore on launch failure (ShowError)
+ctrl.onGameActionStart(11, 1091500, 'LaunchApp');
+assert.equal(stored.get(1091500), bin + ' %command%');
+ctrl.onGameActionShowError(11);
+assert.equal(stored.get(1091500), '');
+assert.equal(backups.has(1091500), false);
+
+// 3. Restore on Failed/Cancelled task change
+ctrl.onGameActionStart(12, 526870, 'LaunchApp');
+assert.equal(stored.get(526870), bin + ' %command% -dx12');
+ctrl.onGameActionTaskChange(12, 'Cancelled');
+assert.equal(stored.get(526870), '-dx12');
+
+// 4. Restore on onDismount (restoreAllActive)
+ctrl.onGameActionStart(13, 526870, 'LaunchApp');
+assert.equal(stored.get(526870), bin + ' %command% -dx12');
+assert.equal(ctrl.restoreAllActive(), 1);
+assert.equal(stored.get(526870), '-dx12');
+
+// 5. Double-wrap guard leaves manual wrapper untouched and does not strip it
+ctrl.onGameActionStart(14, 777, 'LaunchApp');
+assert.equal(stored.get(777), bin + ' %command% --manual');
+ctrl.onGameActionEnd(14);
+assert.equal(stored.get(777), bin + ' %command% --manual');
+
+// 6. Crash recovery restores persisted backups on startup
+stored.set(526870, bin + ' %command% -dx12');
+backups.set(526870, {{ app_id: 526870, original_options: '-dx12', is_shortcut: false }});
+const recovered = await ctrl.restoreCrashBackups();
+assert.equal(recovered, 1);
+assert.equal(stored.get(526870), '-dx12');
+assert.equal(backups.size, 0);
+
+// 7. Manual cleanup strips any leftover wrapper
+stored.set(526870, bin + ' %command% -dx12');
+const cleaned = ctrl.cleanupGames([{{ appId: 526870, launchOptions: stored.get(526870) }}]);
+assert.equal(cleaned, 1);
+assert.equal(stored.get(526870), '-dx12');
+
+console.log('HOOK_OK');
+"""
+        res = subprocess.run(["node", "--experimental-strip-types", "--input-type=module", "-e", script], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("HOOK_OK", res.stdout)
 
 
 if __name__ == "__main__":

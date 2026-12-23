@@ -5,7 +5,7 @@ Standalone Steam launch wrapper, CLI, optional local settings panel, and an unli
 ## What's included
 
 - **Launch wrapper & CLI** (`bin/steam-launch-commander`): wraps Steam game launches, reads plain per-game config files under `~/.config/steam-commander/`, logs the last launch, and provides short, scriptable commands to inspect or update settings.
-- **Unlisted Millennium plugin** (`plugin/`, packaged as a `.star` release file): applies `/full/path/to/steam-launch-commander %command%` to Steam games at launch without requiring Steam to be closed. It invokes the wrapper by full path because Steam's `PATH` may not include `~/.local/bin`.
+- **Unlisted Millennium plugin** (`plugin/`, packaged as a `.star` release file): applies `/full/path/to/steam-launch-commander %command%` when a game launches without requiring Steam to be closed, and restores the game's original Steam launch options afterward. It invokes the wrapper by full path because Steam's `PATH` may not include `~/.local/bin`.
 - **Optional settings panel** (`panel/slc_panel.py`): local web UI (`steam-launch-commander panel`) that lists installed Steam games by name, exposes the global default and per-title toggles, edits per-game options, and handles single-file import/export.
 
 Global Launch Options is an optional alternative if you already use it, not a dependency. **Enable only one** of this plugin or Global Launch Options — if both apply the wrapper, a game could receive it twice.
@@ -30,20 +30,35 @@ The installer checks for Millennium first. If Millennium is missing, it stops wi
 To install a `.star` package downloaded from GitHub Releases:
 
 ```bash
-./install.sh --plugin /path/to/dev.psyberition.steam-launch-commander.star
+./install.sh --plugin /path/to/dev.berition.steam-launch-commander.star
 ```
 
 By default, the installer places:
 - Wrapper & CLI at `~/.local/bin/steam-launch-commander`
 - Settings panel at `~/.local/share/steam-launch-commander/slc_panel.py`
-- Millennium plugin at `~/.local/share/millennium/plugins/dev.psyberition.steam-launch-commander.star` (or your detected Steam/Millennium plugins folder) and adds `dev.psyberition.steam-launch-commander` to `plugins.enabledPlugins` in `~/.config/millennium/config.json`
+- Millennium plugin at `~/.local/share/millennium/plugins/dev.berition.steam-launch-commander.star` (or your detected Steam/Millennium plugins folder) and adds `dev.berition.steam-launch-commander` to `plugins.enabledPlugins` in `~/.config/millennium/config.json`
+
+### Uninstalling and cleanup
+
+```bash
+# Preview what will be removed and cleaned
+./install.sh --uninstall --dry-run
+
+# Remove the wrapper, panel, and plugin, disable it in Millennium, and strip any
+# leftover wrapper entries from Steam's localconfig.vdf files (run with Steam closed)
+./install.sh --uninstall
+```
+
+Uninstalling leaves your per-game settings under `~/.config/steam-commander/` intact. You can also strip any leftover wrapper from installed games while Steam is running via the **Clean up launch options** button in the plugin's Millennium settings view.
 
 ## How a game launches
 
-1. The Millennium plugin updates the game's stored Steam launch options (via Steam's `SetAppLaunchOptions` / `SetShortcutLaunchOptions`) to invoke `/home/<user>/.local/bin/steam-launch-commander %command%`, preserving any existing Steam launch options and avoiding double-wrapping. Because Steam stores these launch options persistently, disabling or uninstalling the plugin later does not automatically strip the wrapper from games that already had it added.
-2. At launch, `steam-launch-commander` checks global settings (`~/.config/steam-commander/settings`) and the game's config file (`~/.config/steam-commander/<appid>`).
-3. If the game is disabled, or if it has no config file, the wrapper runs Steam's original command untouched.
-4. Otherwise, it applies `vars=(...)`, `prefix=(...)`, `custom`, and `args=(...)` and records the result in the last-launch log.
+1. When Steam starts a game launch (`RegisterForGameActionStart` for `LaunchApp`), the Millennium plugin saves the game's original launch options and temporarily applies `/home/<user>/.local/bin/steam-launch-commander %command%` via `SetAppLaunchOptions` / `SetShortcutLaunchOptions`, preserving any existing Steam launch options and skipping games that already invoke `steam-launch-commander`.
+2. As soon as the launch finishes, spawns the game process, fails, or is cancelled (`RegisterForGameActionEnd`, `RegisterForGameActionShowError`, `RegisterForGameActionTaskChange`, `RegisterForAppLifetimeNotifications`, or a 60-second safety timeout), the plugin restores the game's original Steam launch options.
+3. If the plugin is disabled or unloaded mid-launch (`onDismount`), it immediately restores every active game's original launch options. Pre-launch originals are also backed up to `~/.local/state/steam-launch-commander/active-hooks.json` while a launch is in progress and restored automatically on the next Steam start if Steam crashed mid-launch.
+4. During the launch, `steam-launch-commander` checks global settings (`~/.config/steam-commander/settings`) and the game's config file (`~/.config/steam-commander/<appid>`).
+5. If the game is disabled, or if it has no config file, the wrapper runs Steam's original command untouched.
+6. Otherwise, it applies `vars=(...)`, `prefix=(...)`, `custom`, and `args=(...)` and records the result in the last-launch log.
 
 Existing per-game files under `~/.config/steam-commander/<appid>` continue to work with no conversion.
 
@@ -158,7 +173,7 @@ If a game fails to start or behaves unexpectedly after changing launch options:
 
 ## Optional settings panel
 
-Run `steam-launch-commander panel` (or `steam-launch-commander panel 9000`) and open `http://127.0.0.1:8765/` in a browser. The panel:
+Run `steam-launch-commander panel` (or `steam-launch-commander panel 9000`) and open `http://127.0.0.1:8765/` in a browser. The panel listens on localhost and validates the `Host` and `Origin` headers so external pages cannot mutate settings or import files. It:
 
 - Shows the global **Enable for all** switch
 - Lists installed Steam games by name (not app ID) with per-title toggles

@@ -1,9 +1,9 @@
 [plugin]
-id = "dev.psyberition.steam-launch-commander"
+id = "dev.berition.steam-launch-commander"
 name = "Steam Launch Commander"
 version = "0.1.0"
-author = "PSYberition"
-description = "Applies steam-launch-commander %command% to Steam games at launch."
+author = "berition"
+description = "Applies steam-launch-commander %command% for each game launch and restores original launch options afterward."
 
 [backend]
 entry = "backend/main.lua"

@@ -585,6 +585,49 @@ def create_server(
             self.end_headers()
             self.wfile.write(body)
 
+        def _allowed_hosts(self) -> set[str]:
+            bound_host, bound_port = self.server.server_address[:2]
+            hosts: set[str] = set()
+            candidates = [bound_host]
+            if bound_host == "127.0.0.1":
+                candidates.append("localhost")
+            elif bound_host == "localhost":
+                candidates.extend(["127.0.0.1", "::1"])
+            elif bound_host == "::1":
+                candidates.extend(["localhost", "127.0.0.1"])
+            for h in candidates:
+                formatted = f"[{h}]" if ":" in h and not h.startswith("[") else h
+                hosts.add(f"{formatted}:{bound_port}".lower())
+                if bound_port == 80:
+                    hosts.add(formatted.lower())
+            return hosts
+
+        def _check_request_origin(self, require_origin: bool) -> bool:
+            allowed = self._allowed_hosts()
+            host_hdr = (self.headers.get("Host") or "").strip().lower()
+            if not host_hdr or host_hdr not in allowed:
+                self._send_json(403, {"error": "forbidden: invalid Host header"})
+                return False
+            origin_hdr = self.headers.get("Origin")
+            if require_origin:
+                if not origin_hdr:
+                    self._send_json(403, {"error": "forbidden: missing Origin header"})
+                    return False
+            if origin_hdr is not None:
+                parsed_origin = urllib.parse.urlsplit(origin_hdr.strip())
+                origin_netloc = parsed_origin.netloc.lower()
+                if (
+                    parsed_origin.scheme != "http"
+                    or parsed_origin.path != ""
+                    or parsed_origin.query != ""
+                    or parsed_origin.fragment != ""
+                    or origin_netloc not in allowed
+                    or origin_netloc != host_hdr
+                ):
+                    self._send_json(403, {"error": "forbidden: invalid Origin header"})
+                    return False
+            return True
+
         def _read_body(self) -> bytes:
             length = int(self.headers.get("Content-Length", "0") or "0")
             if length > 10 * 1024 * 1024:
@@ -592,6 +635,8 @@ def create_server(
             return self.rfile.read(length) if length > 0 else b""
 
         def do_GET(self) -> None:
+            if not self._check_request_origin(require_origin=False):
+                return
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
             try:
@@ -629,6 +674,8 @@ def create_server(
                 self._send_json(500, {"error": str(exc)})
 
         def do_POST(self) -> None:
+            if not self._check_request_origin(require_origin=True):
+                return
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
             try:

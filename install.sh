@@ -4,8 +4,9 @@ set -euo pipefail
 # Steam Launch Commander installer
 # Checks for Millennium first; if missing, stops with a warning and makes no changes.
 
-plugin_id="dev.psyberition.steam-launch-commander"
+plugin_id="dev.berition.steam-launch-commander"
 dry_run=0
+uninstall=0
 plugin_file=""
 
 usage() {
@@ -13,8 +14,10 @@ usage() {
 Usage: ./install.sh [OPTIONS]
 
 Options:
-  -n, --dry-run         Show what would be installed without changing any files
+  -n, --dry-run         Show what would be changed without touching any files
   --plugin <path.star>  Path to the packaged Millennium .star plugin file
+  --uninstall           Remove the wrapper, panel, and plugin, and strip any leftover
+                        wrapper entries from Steam's localconfig.vdf files
   -h, --help            Show this help message
 EOF
 }
@@ -22,6 +25,7 @@ EOF
 while (( $# )); do
   case "$1" in
     -n|--dry-run) dry_run=1; shift ;;
+    --uninstall) uninstall=1; shift ;;
     --plugin)
       (( $# >= 2 )) || { printf 'error: --plugin requires a path\n' >&2; exit 1; }
       plugin_file="$2"; shift 2 ;;
@@ -39,6 +43,7 @@ fi
 
 xdg_config="${XDG_CONFIG_HOME:-$HOME/.config}"
 xdg_data="${XDG_DATA_HOME:-$HOME/.local/share}"
+xdg_state="${XDG_STATE_HOME:-$HOME/.local/state}"
 bin_dir="${SLC_BIN_DIR:-$HOME/.local/bin}"
 data_dir="${SLC_DATA_DIR:-$xdg_data/steam-launch-commander}"
 millennium_config="${SLC_MILLENNIUM_CONFIG:-$xdg_config/millennium/config.json}"
@@ -58,7 +63,136 @@ detect_millennium_plugins_dir() {
   printf '%s' "$xdg_data/millennium/plugins"
 }
 
+detect_steam_roots() {
+  if [[ -n ${SLC_STEAM_ROOT:-} ]]; then
+    printf '%s\n' "$SLC_STEAM_ROOT"
+    return 0
+  fi
+  local d
+  for d in "$HOME/.local/share/Steam" "$HOME/.steam/steam"; do
+    [[ -d $d ]] && printf '%s\n' "$d"
+  done
+}
+
 millennium_plugins_dir="$(detect_millennium_plugins_dir)"
+bin_dest="$bin_dir/steam-launch-commander"
+panel_dest="$data_dir/slc_panel.py"
+plugin_dest="$millennium_plugins_dir/${plugin_id}.star"
+hook_state_file="$xdg_state/steam-launch-commander/active-hooks.json"
+
+run_uninstall() {
+  command -v python3 > /dev/null || { printf 'error: python3 is required for --uninstall\n' >&2; exit 1; }
+
+  local vdf_files=()
+  local root vdf
+  while IFS= read -r root; do
+    [[ -n $root && -d "$root/userdata" ]] || continue
+    for vdf in "$root"/userdata/*/config/localconfig.vdf; do
+      [[ -f $vdf ]] && vdf_files+=("$vdf")
+    done
+  done < <(detect_steam_roots)
+
+  if (( dry_run )); then
+    [[ -f $bin_dest ]] && printf '[dry-run] remove wrapper: %s\n' "$bin_dest"
+    [[ -f $panel_dest ]] && printf '[dry-run] remove panel:   %s\n' "$panel_dest"
+    [[ -f $plugin_dest ]] && printf '[dry-run] remove plugin:  %s\n' "$plugin_dest"
+    [[ -f $millennium_config ]] && printf '[dry-run] disable plugin: %s in %s\n' "$plugin_id" "$millennium_config"
+    [[ -f $hook_state_file ]] && printf '[dry-run] remove state:   %s\n' "$hook_state_file"
+    for vdf in "${vdf_files[@]}"; do
+      printf '[dry-run] strip leftover wrapper entries from: %s\n' "$vdf"
+    done
+    exit 0
+  fi
+
+  rm -f "$bin_dest" "$panel_dest" "$plugin_dest" "$hook_state_file"
+
+  if [[ -f $millennium_config ]]; then
+    python3 - "$millennium_config" "$plugin_id" <<'PY'
+import json, os, sys
+
+cfg_path = sys.argv[1]
+remove_ids = set(sys.argv[2:])
+with open(cfg_path, "r", encoding="utf-8") as fh:
+    raw = fh.read().strip()
+if not raw:
+    raise SystemExit(0)
+data = json.loads(raw)
+plugins = data.get("plugins")
+if isinstance(plugins, dict) and isinstance(plugins.get("enabledPlugins"), list):
+    before = plugins["enabledPlugins"]
+    after = [p for p in before if p not in remove_ids]
+    if after != before:
+        plugins["enabledPlugins"] = after
+        tmp_path = f"{cfg_path}.tmp.{os.getpid()}"
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2)
+            fh.write("\n")
+        os.replace(tmp_path, cfg_path)
+PY
+  fi
+
+  local cleaned_total=0
+  if (( ${#vdf_files[@]} > 0 )); then
+    cleaned_total="$(python3 - "${vdf_files[@]}" <<'PY'
+import os, re, sys
+
+LINE_RE = re.compile(r'^(\s*"LaunchOptions"\s*")((?:\\.|[^"\\])*)("\s*)$')
+WRAP_WITH_CMD = re.compile(
+    r"""(?:\\"[^"]*steam-launch-commander\\"|'[^']*steam-launch-commander'|\S*steam-launch-commander)\s+(?=%command%)"""
+)
+WRAP_BARE = re.compile(
+    r"""(?:^|\s)(?:\\"[^"]*steam-launch-commander\\"|'[^']*steam-launch-commander'|\S*steam-launch-commander)(?=\s|$)"""
+)
+
+def strip_wrapper(val: str) -> str:
+    if "steam-launch-commander" not in val:
+        return val
+    s = WRAP_WITH_CMD.sub(" ", val)
+    s = WRAP_BARE.sub(" ", s)
+    s = re.sub(r'\s+', ' ', s).strip()
+    if s == "%command%":
+        return ""
+    if s.startswith("%command% "):
+        return s[len("%command% "):].strip()
+    return s
+
+total = 0
+for vdf_path in sys.argv[1:]:
+    with open(vdf_path, "r", encoding="utf-8", errors="surrogateescape") as fh:
+        lines = fh.readlines()
+    changed = 0
+    out = []
+    for line in lines:
+        nl = "\n" if line.endswith("\n") else ""
+        body = line[:-1] if nl else line
+        m = LINE_RE.match(body)
+        if m and "steam-launch-commander" in m.group(2):
+            cleaned = strip_wrapper(m.group(2))
+            if cleaned != m.group(2):
+                body = f"{m.group(1)}{cleaned}{m.group(3)}"
+                changed += 1
+        out.append(body + nl)
+    if changed:
+        tmp_path = f"{vdf_path}.tmp.{os.getpid()}"
+        with open(tmp_path, "w", encoding="utf-8", errors="surrogateescape") as fh:
+            fh.writelines(out)
+        os.replace(tmp_path, vdf_path)
+        total += changed
+
+print(total)
+PY
+)"
+  fi
+
+  printf 'uninstalled Steam Launch Commander (plugin %s disabled and removed)\n' "$plugin_id"
+  printf 'stripped leftover wrapper from %s Steam LaunchOptions entry/entries\n' "$cleaned_total"
+  printf 'note: Per-game settings in %s/steam-commander were left intact.\n' "$xdg_config"
+  exit 0
+}
+
+if (( uninstall )); then
+  run_uninstall
+fi
 
 millennium_installed() {
   [[ -f $millennium_config ]] && return 0
@@ -106,10 +240,6 @@ PY
     exit 1
   fi
 fi
-
-bin_dest="$bin_dir/steam-launch-commander"
-panel_dest="$data_dir/slc_panel.py"
-plugin_dest="$millennium_plugins_dir/${plugin_id}.star"
 
 if (( dry_run )); then
   printf '[dry-run] install wrapper: %s -> %s\n' "$bin_src" "$bin_dest"
