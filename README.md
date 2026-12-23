@@ -182,6 +182,10 @@ Run `steam-launch-commander panel` (or `steam-launch-commander panel 9000`) and 
 
 - Future game settings toggles
 
+## Known incompatibilities
+
+- **Global Launch Options:** enable only one of this plugin or Global Launch Options. If both apply the wrapper, a game could receive it twice.
+
 ## License
 
 MIT — see [LICENSE](LICENSE).
