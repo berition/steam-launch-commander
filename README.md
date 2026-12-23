@@ -1,0 +1,174 @@
+# Steam Launch Commander
+
+Standalone Steam launch wrapper, CLI, optional local settings panel, and an unlisted Millennium plugin for managing per-game launch environments on Linux.
+
+## What's included
+
+- **Launch wrapper & CLI** (`bin/steam-launch-commander`): wraps Steam game launches, reads plain per-game config files under `~/.config/steam-commander/`, logs the last launch, and provides short, scriptable commands to inspect or update settings.
+- **Unlisted Millennium plugin** (`plugin/`, packaged as a `.star` release file): applies `/full/path/to/steam-launch-commander %command%` to Steam games at launch without requiring Steam to be closed. It invokes the wrapper by full path because Steam's `PATH` may not include `~/.local/bin`.
+- **Optional settings panel** (`panel/slc_panel.py`): local web UI (`steam-launch-commander panel`) that lists installed Steam games by name, exposes the global default and per-title toggles, edits per-game options, and handles single-file import/export.
+
+Global Launch Options is an optional alternative if you already use it, not a dependency. **Enable only one** of this plugin or Global Launch Options — if both apply the wrapper, a game could receive it twice.
+
+## Requirements
+
+- Linux with Bash, `tar`, and Python 3
+- [Millennium](https://steambrew.app/) installed for Steam (required by the installer for the global launch hook)
+
+## Installation
+
+```bash
+# Preview every file and config change without touching disk
+./install.sh --dry-run
+
+# Install the wrapper, panel, and Millennium plugin, and enable the plugin
+./install.sh
+```
+
+The installer checks for Millennium first. If Millennium is missing, it stops with a warning and makes no changes so you are never left with a half-installed setup.
+
+To install a `.star` package downloaded from GitHub Releases:
+
+```bash
+./install.sh --plugin /path/to/dev.psyberition.steam-launch-commander.star
+```
+
+By default, the installer places:
+- Wrapper & CLI at `~/.local/bin/steam-launch-commander`
+- Settings panel at `~/.local/share/steam-launch-commander/slc_panel.py`
+- Millennium plugin at `~/.local/share/millennium/plugins/dev.psyberition.steam-launch-commander.star` (or your detected Steam/Millennium plugins folder) and adds `dev.psyberition.steam-launch-commander` to `plugins.enabledPlugins` in `~/.config/millennium/config.json`
+
+## How a game launches
+
+1. The Millennium plugin ensures the game's Steam launch options invoke `/home/<user>/.local/bin/steam-launch-commander %command%` (preserving any existing Steam launch options).
+2. At launch, `steam-launch-commander` checks global settings (`~/.config/steam-commander/settings`) and the game's config file (`~/.config/steam-commander/<appid>`).
+3. If the game is disabled, or if it has no config file, the wrapper runs Steam's original command untouched.
+4. Otherwise, it applies `vars=(...)`, `prefix=(...)`, `custom`, and `args=(...)` and records the result in the last-launch log.
+
+Existing per-game files under `~/.config/steam-commander/<appid>` continue to work with no conversion.
+
+## Global default and per-title exceptions
+
+Settings live in plain files under `~/.config/steam-commander/` (not in Millennium's plugin config):
+
+- **`enable_all=true` (default):** Steam Launch Commander is enabled for every game. Toggling a game off adds its app ID to `exceptions=(...)`, making the list a **blacklist**.
+- **`enable_all=false`:** Steam Launch Commander is disabled by default. Toggling a game on adds its app ID to `exceptions=(...)`, making the list a **whitelist**.
+
+## File layout and config format
+
+### Global settings: `~/.config/steam-commander/settings`
+
+```bash
+# Steam Launch Commander global settings
+enable_all=true
+exceptions=(526870 1091500)
+```
+
+### Per-game settings: `~/.config/steam-commander/<appid>`
+
+Each per-game file is a plain bash file defining any combination of:
+
+```bash
+# Satisfactory
+vars=(PROTON_ENABLE_WAYLAND=1 MANGOHUD=1)
+prefix=(gamemoderun mangohud)
+args=(--skip-launcher -dx12)
+custom=('gamescope' '-W' '2560' '-H' '1440' '--' '%command%')
+```
+
+- `vars=(...)`: environment variables passed via `env`
+- `prefix=(...)`: wrapper commands run in front of the game
+- `args=(...)`: extra arguments appended after the game command
+- `custom`: optional custom command template (string or array); `%command%` marks where the game command goes
+
+### Logs
+
+- **Last launch:** `~/.local/state/steam-launch-commander/last-launch.log` — timestamp, app ID, enabled state, config file path, applied settings, original Steam command, final command, and exit code.
+- **Launch history:** `~/.local/state/steam-commander.log` — rolling 500-line log of launches.
+
+## CLI reference
+
+All `<game>` arguments accept either an installed game's name or its numeric Steam app ID.
+
+```bash
+# Global overview
+steam-launch-commander status
+
+# Inspect one game (app ID, enabled state, config file, and exact command)
+steam-launch-commander status "Satisfactory"
+steam-launch-commander status 526870 -- /path/to/reaper SteamLaunch AppId=526870 -- game.exe
+
+# Preview the exact command without launching
+steam-launch-commander dry-run "Satisfactory"
+
+# Read the last launch log (settings applied, final command, exit status)
+steam-launch-commander log
+
+# List installed Steam games by name with on/off state
+steam-launch-commander list
+
+# Switch global default between blacklist (on) and whitelist (off)
+steam-launch-commander set enable-all on
+steam-launch-commander set enable-all off
+
+# Flip a single game on or off
+steam-launch-commander set "Satisfactory" enabled off
+steam-launch-commander set "Satisfactory" enabled on
+
+# Edit per-game settings without hand-editing files
+steam-launch-commander set "Satisfactory" vars PROTON_ENABLE_WAYLAND=1
+steam-launch-commander set "Satisfactory" prefix gamemoderun mangohud
+steam-launch-commander set "Satisfactory" args -- --skip-launcher
+steam-launch-commander set "Satisfactory" custom 'gamescope -f -- %command%'
+
+# Clear a single key
+steam-launch-commander set "Satisfactory" prefix --clear
+steam-launch-commander set "Satisfactory" custom --clear
+
+# Back up and restore all settings as one file
+steam-launch-commander export my-settings.tar
+steam-launch-commander import my-settings.tar
+
+# Start the optional local settings panel (default port 8765)
+steam-launch-commander panel
+```
+
+## Fixing a broken game
+
+If a game fails to start or behaves unexpectedly after changing launch options:
+
+1. **Check the last launch log** to see what actually ran and its exit code:
+   ```bash
+   steam-launch-commander log
+   ```
+2. **Inspect the game's current config and resolved command:**
+   ```bash
+   steam-launch-commander status "My Game"
+   ```
+3. **Clear the setting that broke it** and preview the result with `dry-run`:
+   ```bash
+   steam-launch-commander set "My Game" prefix --clear
+   steam-launch-commander set "My Game" custom --clear
+   steam-launch-commander dry-run "My Game"
+   ```
+4. **Or bypass the wrapper for that title** while keeping your config file intact:
+   ```bash
+   steam-launch-commander set "My Game" enabled off
+   ```
+
+## Optional settings panel
+
+Run `steam-launch-commander panel` (or `steam-launch-commander panel 9000`) and open `http://127.0.0.1:8765/` in a browser. The panel:
+
+- Shows the global **Enable for all** switch
+- Lists installed Steam games by name (not app ID) with per-title toggles
+- Opens a game's options when you click its title (enabled toggle and custom command, with live command preview)
+- Exports and imports all settings as a single `.tar` file
+
+## Planned
+
+- Future game settings toggles
+
+## License
+
+MIT — see [LICENSE](LICENSE).
