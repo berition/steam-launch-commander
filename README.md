@@ -159,6 +159,81 @@ steam-launch-commander import my-settings.tar
 steam-launch-commander panel
 ```
 
+### JSON output
+
+Add `--json` to `status`, `list`, `log`, or `dry-run` to print one JSON object, which is useful for scripts:
+
+```bash
+steam-launch-commander list --json
+steam-launch-commander dry-run "Satisfactory" --json -- /path/to/game --fullscreen
+```
+
+Put `--json` before `-- <command>`. Everything after that separator is passed to the game command. Without `--json`, the commands keep their usual text output.
+
+If a command fails with `--json`, it prints an error to standard output and exits with the same non-zero status as `code`:
+
+```json
+{"error": "unknown game: Missing Game", "code": 1}
+```
+
+App IDs are strings. Commands and settings are arrays of their individual arguments, without shell quoting. Times are local timestamps as recorded in the log.
+
+**`status --json`**
+
+- `enable_all` (boolean): the global default.
+- `exceptions` (array of strings): app IDs that differ from the global default.
+- `installed_games` (integer): number of installed games.
+- `config_dir` (string): settings directory.
+- `last_launch` (string or null): time of the last launch, or `null` if there is none.
+
+```json
+{"enable_all": true, "exceptions": ["1091500"], "installed_games": 2, "config_dir": "/home/user/.config/steam-commander", "last_launch": null}
+```
+
+**`status <game> --json`**
+
+`appid` (string), `name` (string, or `null` if unknown), `enabled` (boolean), `config_path` (string), `config_present` (boolean), and `command` (array of strings).
+
+```json
+{"appid": "526870", "name": "Satisfactory", "enabled": true, "config_path": "/home/user/.config/steam-commander/526870", "config_present": true, "command": ["mangohud", "%command%"]}
+```
+
+**`list --json`**
+
+`enable_all` (boolean) and `games` (array), sorted by name. Each game has `appid` (string), `name` (string), and `enabled` (boolean). The array is empty if no games are installed.
+
+```json
+{"enable_all": true, "games": [{"appid": "526870", "name": "Satisfactory", "enabled": true}]}
+```
+
+**`log --json`**
+
+`last_launch` is `null` if no launch has been recorded. Otherwise it is an object containing:
+
+- `time` (string): when the launch started.
+- `appid` (string or null): the game, or `null` if no app ID was detected.
+- `enabled` (boolean): whether the wrapper was enabled for that launch.
+- `already_wrapped` (boolean): whether another instance of the wrapper was already active.
+- `config_path` (string or null): the per-game settings file.
+- `config_present` (boolean): whether that file existed.
+- `applied` (boolean): whether the per-game settings were applied.
+- `vars`, `prefix`, `args`, `custom`, `steam_command`, `command` (arrays of strings): saved settings, the original command, and the command that ran.
+- `exit_code` (integer): the exit status of the command.
+
+`last-launch --json` is an alias and returns the same object.
+
+```json
+{"last_launch": {"time": "2026-01-02 03:04:05", "appid": "526870", "enabled": true, "already_wrapped": false, "config_path": "/home/user/.config/steam-commander/526870", "config_present": true, "applied": true, "vars": [], "prefix": ["mangohud"], "args": [], "custom": [], "steam_command": ["game"], "command": ["mangohud", "game"], "exit_code": 0}}
+```
+
+**`dry-run <game> --json`**
+
+`appid` (string), `enabled` (boolean), `applied` (boolean, whether per-game settings apply), and `command` (array of strings). Nothing is launched.
+
+```json
+{"appid": "526870", "enabled": true, "applied": true, "command": ["mangohud", "%command%"]}
+```
+
 ## Fixing a broken game
 
 If a game fails to start or behaves unexpectedly after changing launch options:
