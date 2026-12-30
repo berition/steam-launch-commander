@@ -501,7 +501,9 @@ cmd_status() {
     print_game_status "$json_id" "$@"
     return $?
   fi
-  print_game_status "$(need_game "$g")" "$@"
+  local id
+  id="$(need_game "$g")" || exit 1
+  print_game_status "$id" "$@"
 }
 
 cmd_dry_run() {
@@ -512,7 +514,7 @@ cmd_dry_run() {
   if (( json_output )); then
     id="$(resolve_game "$g")" || die "unknown game: $g"
   else
-    id="$(need_game "$g")"
+    id="$(need_game "$g")" || exit 1
   fi
   local cmd=("$@")
   (( ${#cmd[@]} )) || cmd=("%command%")

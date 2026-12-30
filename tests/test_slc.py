@@ -81,6 +81,14 @@ class TestWrapperAndCLI(unittest.TestCase):
         self.assertIn("enabled: yes", st.stdout)
         self.assertIn("(missing)", st.stdout)
 
+    def test_unknown_game_text_mode_exits_with_error(self) -> None:
+        for command in ("status", "dry-run"):
+            with self.subTest(command=command):
+                res = self.run_cli(command, "Missing Game")
+                self.assertEqual(res.returncode, 1)
+                self.assertEqual(res.stderr, "unknown game: Missing Game\n")
+                self.assertEqual(res.stdout, "")
+
     def test_existing_per_game_config_unchanged_and_launch_log(self) -> None:
         self.conf_dir.mkdir(parents=True, exist_ok=True)
         (self.conf_dir / "526870").write_text(
