@@ -1041,5 +1041,267 @@ class TestMillenniumBackendRuntime(unittest.TestCase):
             self._check_backend(backend)
 
 
+class TestJSONOutput(unittest.TestCase):
+    fixture = REPO_ROOT / "tests" / "fixtures" / "text-output.json"
+
+    def setUp(self) -> None:
+        self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="slc-test-json-"))
+        self.steam_root = create_mock_steam_root(self.tmp)
+        self.conf_dir = self.tmp / "config" / "steam-commander"
+        self.state_dir = self.tmp / "state"
+        self.last_log = self.state_dir / "steam-launch-commander" / "last-launch.log"
+        self.env = os.environ.copy()
+        self.env.update({
+            "HOME": str(self.tmp),
+            "SLC_STEAM_ROOT": str(self.steam_root),
+            "SLC_CONFIG_DIR": str(self.conf_dir),
+            "XDG_STATE_HOME": str(self.state_dir),
+        })
+        for key in ("STEAM_LAUNCH_COMMANDER_ACTIVE", "SteamAppId", "SteamGameId"):
+            self.env.pop(key, None)
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def run_cli(self, *args: str, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+        env = self.env.copy()
+        if extra_env:
+            env.update(extra_env)
+        binary = getattr(self, "binary", CLI_BIN)
+        return subprocess.run([str(binary), *args], capture_output=True, text=True, env=env)
+
+    def configure(self) -> None:
+        self.conf_dir.mkdir(parents=True, exist_ok=True)
+        (self.conf_dir / "settings").write_text("enable_all=true\nexceptions=(1091500)\n", encoding="utf-8")
+        (self.conf_dir / "526870").write_text(
+            "# Satisfactory\nvars=(SLC_TEST_VAR=hello)\nprefix=(env)\nargs=(--extra-arg)\n",
+            encoding="utf-8",
+        )
+
+    def write_log(self) -> None:
+        self.last_log.parent.mkdir(parents=True, exist_ok=True)
+        self.last_log.write_text(
+            "time: 2026-01-02 03:04:05\n"
+            "appid: 526870\n"
+            "enabled: yes\n"
+            f"config: {self.conf_dir / '526870'} (present)\n"
+            "applied: yes\n"
+            "vars: SLC_TEST_VAR=hello\n"
+            "prefix: env\n"
+            "args: --extra-arg\n"
+            "custom: \n"
+            "steam_command: /bin/echo game\n"
+            "command: env SLC_TEST_VAR=hello env /bin/echo game --extra-arg\n"
+            "exit: 7\n",
+            encoding="utf-8",
+        )
+
+    def get_json(self, *args: str) -> dict:
+        res = self.run_cli(*args)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(res.stderr, "")
+        data = json.loads(res.stdout)
+        self.assertIsInstance(data, dict)
+        return data
+
+    def assert_types(self, data: dict, expected: dict) -> None:
+        self.assertEqual(set(data), set(expected))
+        for key, typ in expected.items():
+            with self.subTest(key=key):
+                self.assertIs(type(data[key]), typ)
+
+    def assert_strings(self, values: list) -> None:
+        self.assertIsInstance(values, list)
+        for value in values:
+            self.assertIsInstance(value, str)
+
+    def test_status_json(self) -> None:
+        empty = self.get_json("status", "--json")
+        self.assertEqual(empty, {
+            "enable_all": True,
+            "exceptions": [],
+            "installed_games": 2,
+            "config_dir": str(self.conf_dir),
+            "last_launch": None,
+        })
+        self.configure()
+        self.write_log()
+        data = self.get_json("status", "--json")
+        self.assert_types(data, {
+            "enable_all": bool,
+            "exceptions": list,
+            "installed_games": int,
+            "config_dir": str,
+            "last_launch": str,
+        })
+        self.assertEqual(data["exceptions"], ["1091500"])
+        self.assertEqual(data["last_launch"], "2026-01-02 03:04:05")
+
+        game = self.get_json("status", "--json", "Satisfactory", "--", "/bin/echo", "two words")
+        self.assert_types(game, {
+            "appid": str,
+            "name": str,
+            "enabled": bool,
+            "config_path": str,
+            "config_present": bool,
+            "command": list,
+        })
+        self.assertEqual(game, {
+            "appid": "526870",
+            "name": "Satisfactory",
+            "enabled": True,
+            "config_path": str(self.conf_dir / "526870"),
+            "config_present": True,
+            "command": ["env", "SLC_TEST_VAR=hello", "env", "/bin/echo", "two words", "--extra-arg"],
+        })
+        missing = self.get_json("status", "999", "--json")
+        self.assertIsNone(missing["name"])
+        self.assertIs(missing["config_present"], False)
+        self.assertEqual(missing["command"], ["%command%"])
+
+    def test_list_json(self) -> None:
+        self.configure()
+        data = self.get_json("list", "--json")
+        self.assert_types(data, {"enable_all": bool, "games": list})
+        self.assertEqual(data, {
+            "enable_all": True,
+            "games": [
+                {"appid": "1091500", "name": "Cyberpunk 2077", "enabled": False},
+                {"appid": "526870", "name": "Satisfactory", "enabled": True},
+            ],
+        })
+        for game in data["games"]:
+            self.assert_types(game, {"appid": str, "name": str, "enabled": bool})
+        for manifest in (self.steam_root / "steamapps").glob("appmanifest_*.acf"):
+            manifest.unlink()
+        self.assertEqual(self.get_json("list", "--json"), {"enable_all": True, "games": []})
+
+    def test_dry_run_json(self) -> None:
+        self.configure()
+        data = self.get_json("dry-run", "526870", "--json", "--", "/bin/echo", "--json", "", 'quote"\\line\nnext')
+        self.assert_types(data, {"appid": str, "enabled": bool, "applied": bool, "command": list})
+        self.assert_strings(data["command"])
+        self.assertEqual(data, {
+            "appid": "526870",
+            "enabled": True,
+            "applied": True,
+            "command": ["env", "SLC_TEST_VAR=hello", "env", "/bin/echo", "--json", "", 'quote"\\line\nnext', "--extra-arg"],
+        })
+        disabled = self.get_json("dry-run", "--json", "Cyberpunk 2077")
+        self.assertEqual(disabled, {
+            "appid": "1091500", "enabled": False, "applied": False, "command": ["%command%"],
+        })
+        self.assertFalse(self.state_dir.exists())
+
+    def test_log_json(self) -> None:
+        self.assertEqual(self.get_json("log", "--json"), {"last_launch": None})
+        self.configure()
+        self.write_log()
+        data = self.get_json("log", "--json")
+        self.assert_types(data, {"last_launch": dict})
+        launch = data["last_launch"]
+        self.assert_types(launch, {
+            "time": str,
+            "appid": str,
+            "enabled": bool,
+            "already_wrapped": bool,
+            "config_path": str,
+            "config_present": bool,
+            "applied": bool,
+            "vars": list,
+            "prefix": list,
+            "args": list,
+            "custom": list,
+            "steam_command": list,
+            "command": list,
+            "exit_code": int,
+        })
+        for key in ("vars", "prefix", "args", "custom", "steam_command", "command"):
+            self.assert_strings(launch[key])
+        self.assertEqual(launch["exit_code"], 7)
+        self.assertEqual(launch["steam_command"], ["/bin/echo", "game"])
+        self.assertEqual(self.get_json("last-launch", "--json"), data)
+
+        special = ["", "two words", "it's", "back\\slash", "line\nbreak", "tab\t", "é", "$HOME"]
+        args = ["/bin/sh", "-c", "exit 3", "game", *special]
+        res = self.run_cli(*args, extra_env={"SteamAppId": "526870"})
+        self.assertEqual(res.returncode, 3, res.stderr)
+        actual = self.get_json("log", "--json")["last_launch"]
+        self.assertEqual(actual["steam_command"], args)
+        self.assertEqual(actual["command"], ["env", "SLC_TEST_VAR=hello", "env", *args, "--extra-arg"])
+        self.assertEqual(actual["exit_code"], 3)
+
+        res = self.run_cli("/bin/true", extra_env={"SteamAppId": "0", "SteamGameId": "0"})
+        self.assertEqual(res.returncode, 0, res.stderr)
+        unknown = self.get_json("log", "--json")["last_launch"]
+        self.assertIsNone(unknown["appid"])
+        self.assertEqual(unknown["config_path"], str(self.conf_dir) + "/")
+
+    def test_json_errors(self) -> None:
+        cases = [
+            (("status", "Missing Game", "--json"), "unknown game: Missing Game"),
+            (("dry-run", "--json", "Missing Game"), "unknown game: Missing Game"),
+            (("dry-run", "--json"), "usage: steam-launch-commander dry-run <game> [-- <command>...]"),
+        ]
+        for args, message in cases:
+            with self.subTest(args=args):
+                res = self.run_cli(*args)
+                self.assertEqual(res.returncode, 1)
+                self.assertEqual(res.stderr, "")
+                data = json.loads(res.stdout)
+                self.assertEqual(data, {"error": message, "code": 1})
+                self.assert_types(data, {"error": str, "code": int})
+
+    @unittest.skipIf(os.geteuid() == 0, "root can read files regardless of permissions")
+    def test_json_unreadable_log(self) -> None:
+        self.write_log()
+        self.last_log.chmod(0)
+        try:
+            for command in ("log", "status"):
+                res = self.run_cli(command, "--json")
+                self.assertEqual(res.returncode, 1)
+                data = json.loads(res.stdout)
+                self.assert_types(data, {"error": str, "code": int})
+                self.assertEqual(data["code"], 1)
+                self.assertIn("cannot read last launch log", data["error"])
+        finally:
+            self.last_log.chmod(0o600)
+
+    def text_outputs(self) -> list:
+        commands = [
+            ("status",), ("list",), ("log",),
+            ("status", "Satisfactory"), ("dry-run", "Satisfactory"),
+        ]
+        results = []
+
+        def collect() -> None:
+            for command in commands:
+                res = self.run_cli(*command)
+                results.append({
+                    "args": list(command),
+                    "stdout": res.stdout.replace(str(self.tmp), "<tmp>"),
+                    "stderr": res.stderr.replace(str(self.tmp), "<tmp>"),
+                    "code": res.returncode,
+                })
+
+        collect()
+        self.configure()
+        self.write_log()
+        collect()
+        res = self.run_cli("dry-run", "526870", "--", "/bin/echo", "--json")
+        results.append({
+            "args": ["dry-run", "526870", "--", "/bin/echo", "--json"],
+            "stdout": res.stdout,
+            "stderr": res.stderr,
+            "code": res.returncode,
+        })
+        return results
+
+    def test_default_text_output_matches_fixture(self) -> None:
+        expected = json.loads(self.fixture.read_text(encoding="utf-8"))
+        self.assertEqual(self.text_outputs(), expected)
+
+
+
 if __name__ == "__main__":
     unittest.main()

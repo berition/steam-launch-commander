@@ -1,0 +1,98 @@
+[
+  {
+    "args": [
+      "status"
+    ],
+    "stdout": "enable_all: yes\nexceptions: 0\ninstalled_games: 2\nconfig_dir: <tmp>/config/steam-commander\nlast_launch: none\n",
+    "stderr": "",
+    "code": 0
+  },
+  {
+    "args": [
+      "list"
+    ],
+    "stdout": "enable_all: yes\non\t1091500\tCyberpunk 2077\non\t526870\tSatisfactory\n",
+    "stderr": "",
+    "code": 0
+  },
+  {
+    "args": [
+      "log"
+    ],
+    "stdout": "last launch: none\n",
+    "stderr": "",
+    "code": 0
+  },
+  {
+    "args": [
+      "status",
+      "Satisfactory"
+    ],
+    "stdout": "appid: 526870\nname: Satisfactory\nenabled: yes\nconfig: <tmp>/config/steam-commander/526870 (missing)\ncommand: %command%\n",
+    "stderr": "",
+    "code": 0
+  },
+  {
+    "args": [
+      "dry-run",
+      "Satisfactory"
+    ],
+    "stdout": "appid: 526870\nenabled: yes\ncommand: %command%\n",
+    "stderr": "",
+    "code": 0
+  },
+  {
+    "args": [
+      "status"
+    ],
+    "stdout": "enable_all: yes\nexceptions: 1\ninstalled_games: 2\nconfig_dir: <tmp>/config/steam-commander\nlast_launch: 2026-01-02 03:04:05\n",
+    "stderr": "",
+    "code": 0
+  },
+  {
+    "args": [
+      "list"
+    ],
+    "stdout": "enable_all: yes\noff\t1091500\tCyberpunk 2077\non\t526870\tSatisfactory\n",
+    "stderr": "",
+    "code": 0
+  },
+  {
+    "args": [
+      "log"
+    ],
+    "stdout": "time: 2026-01-02 03:04:05\nappid: 526870\nenabled: yes\nconfig: <tmp>/config/steam-commander/526870 (present)\napplied: yes\nvars: SLC_TEST_VAR=hello\nprefix: env\nargs: --extra-arg\ncustom: \nsteam_command: /bin/echo game\ncommand: env SLC_TEST_VAR=hello env /bin/echo game --extra-arg\nexit: 7\n",
+    "stderr": "",
+    "code": 0
+  },
+  {
+    "args": [
+      "status",
+      "Satisfactory"
+    ],
+    "stdout": "appid: 526870\nname: Satisfactory\nenabled: yes\nconfig: <tmp>/config/steam-commander/526870 (present)\ncommand: env SLC_TEST_VAR=hello env %command% --extra-arg\n",
+    "stderr": "",
+    "code": 0
+  },
+  {
+    "args": [
+      "dry-run",
+      "Satisfactory"
+    ],
+    "stdout": "appid: 526870\nenabled: yes\ncommand: env SLC_TEST_VAR=hello env %command% --extra-arg\n",
+    "stderr": "",
+    "code": 0
+  },
+  {
+    "args": [
+      "dry-run",
+      "526870",
+      "--",
+      "/bin/echo",
+      "--json"
+    ],
+    "stdout": "appid: 526870\nenabled: yes\ncommand: env SLC_TEST_VAR=hello env /bin/echo --json --extra-arg\n",
+    "stderr": "",
+    "code": 0
+  }
+]

@@ -22,7 +22,15 @@ last_log="$state_dir/steam-launch-commander/last-launch.log"
 settings_file="$conf_dir/settings"
 version="0.1.0"
 
-die() { printf '%s\n' "$*" >&2; exit 1; }
+json_output=0
+die() {
+  if (( json_output )); then
+    python3 -c 'import json, sys; print(json.dumps({"error": sys.argv[1], "code": 1}, ensure_ascii=False))' "$*"
+    exit 1
+  fi
+  printf '%s\n' "$*" >&2
+  exit 1
+}
 
 # ────────────────────────────────────────────────────────────────────────────── global state ──
 enable_all=true
@@ -246,6 +254,183 @@ run_wrapper() {
   exit "$status"
 }
 
+# ─────────────────────────────────────────────────────────────────────────────── JSON output ──
+json_field() {
+  local key="$1" type="$2"
+  shift 2
+  printf '%s\0' "$key" "$type" "$#" "$@"
+}
+
+emit_json() {
+  local slc_encoder
+  IFS= read -r -d '' slc_encoder <<'SLC_JSON_ENCODER' || true
+import json, os, re, sys
+
+def words(s):
+    out, cur = [], bytearray()
+    i, active = 0, False
+    escapes = {"a": 7, "b": 8, "e": 27, "E": 27, "f": 12, "n": 10, "r": 13, "t": 9, "v": 11}
+    while i < len(s):
+        c = s[i]
+        if c == " ":
+            if active:
+                out.append(cur.decode("utf-8", "replace"))
+                cur = bytearray()
+                active = False
+            i += 1
+            continue
+        active = True
+        if c == "\\":
+            if i + 1 < len(s):
+                cur.extend(s[i + 1].encode("utf-8"))
+            i += 2
+        elif s.startswith("$'", i):
+            i += 2
+            while i < len(s) and s[i] != "'":
+                c = s[i]
+                if c == "\\" and i + 1 < len(s):
+                    i += 1
+                    c = s[i]
+                    if c in escapes:
+                        cur.append(escapes[c])
+                        i += 1
+                    elif c in "01234567":
+                        m = re.match(r"[0-7]{1,3}", s[i:])
+                        cur.append(int(m.group(), 8) & 255)
+                        i += len(m.group())
+                    elif c in "xuU":
+                        limit = {"x": 2, "u": 4, "U": 8}[c]
+                        m = re.match(r"[0-9a-fA-F]{1,%d}" % limit, s[i + 1:])
+                        if m:
+                            n = int(m.group(), 16)
+                            if c == "x":
+                                cur.append(n)
+                            else:
+                                cur.extend(chr(n).encode("utf-8", "replace"))
+                            i += 1 + len(m.group())
+                        else:
+                            cur.extend(("\\" + c).encode())
+                            i += 1
+                    else:
+                        cur.extend(c.encode("utf-8"))
+                        i += 1
+                else:
+                    cur.extend(c.encode("utf-8"))
+                    i += 1
+            i += 1
+        elif c == "'":
+            end = s.find("'", i + 1)
+            if end < 0:
+                end = len(s)
+            cur.extend(s[i + 1:end].encode("utf-8"))
+            i = end + 1
+        else:
+            cur.extend(c.encode("utf-8"))
+            i += 1
+    if active:
+        out.append(cur.decode("utf-8", "replace"))
+    return out
+
+def emit(obj):
+    print(json.dumps(obj, ensure_ascii=False))
+
+if len(sys.argv) > 1 and sys.argv[1] == "log":
+    path = sys.argv[2]
+    if not os.path.isfile(path):
+        emit({"last_launch": None})
+        sys.exit(0)
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            content = f.read()
+    except OSError as exc:
+        emit({"error": "cannot read last launch log: " + str(exc), "code": 1})
+        sys.exit(1)
+    data = {}
+    for line in content.split("\n"):
+        key, sep, value = line.partition(": ")
+        if sep:
+            data[key] = value
+    config = data.get("config", "")
+    config_path, sep, state = config.rpartition(" (")
+    enabled = data.get("enabled", "")
+    code = data.get("exit", "")
+    appid = data.get("appid", "")
+    launch = {
+        "time": data.get("time"),
+        "appid": None if appid in ("", "unknown") else appid,
+        "enabled": enabled.split(" ")[0] == "yes",
+        "already_wrapped": enabled.endswith(" (already wrapped)"),
+        "config_path": None if config in ("", "none (missing)") else (config_path if sep else config),
+        "config_present": config.endswith(" (present)"),
+        "applied": data.get("applied") == "yes",
+    }
+    for key in ("vars", "prefix", "args", "custom", "steam_command", "command"):
+        launch[key] = words(data.get(key, ""))
+    launch["exit_code"] = int(code) if re.fullmatch(r"[0-9]+", code) else None
+    emit({"last_launch": launch})
+    sys.exit(0)
+
+parts = sys.stdin.buffer.read().decode("utf-8", "replace").split("\0")
+obj, target = {}, None
+i = 0
+while i < len(parts) - 1:
+    key, typ, count = parts[i], parts[i + 1], int(parts[i + 2])
+    vals = parts[i + 3:i + 3 + count]
+    i += 3 + count
+    if typ == "item":
+        target = {}
+        obj.setdefault(key, []).append(target)
+        continue
+    if typ == "end":
+        target = None
+        continue
+    if typ == "string":
+        value = vals[0]
+    elif typ == "optional":
+        value = vals[0] if vals[0] != "" else None
+    elif typ == "bool":
+        value = vals[0] == "true"
+    elif typ == "int":
+        value = int(vals[0])
+    elif typ == "array":
+        value = vals
+    else:
+        raise ValueError(typ)
+    (obj if target is None else target)[key] = value
+emit(obj)
+SLC_JSON_ENCODER
+  python3 -c "$slc_encoder" "$@"
+}
+
+dispatch_read() {
+  local dr_command="$1"
+  shift
+  local dr_arg dr_found=0 dr_end=0
+  local -a dr_args=()
+  for dr_arg in "$@"; do
+    [[ $dr_arg == -- ]] && break
+    [[ $dr_arg == --json ]] && dr_found=1
+  done
+  if (( dr_found )); then
+    json_output=1
+    command -v python3 > /dev/null || { json_output=0; die "python3 is required for --json"; }
+    for dr_arg in "$@"; do
+      [[ $dr_arg == -- ]] && dr_end=1
+      if (( ! dr_end )) && [[ $dr_arg == --json ]]; then
+        continue
+      fi
+      dr_args+=("$dr_arg")
+    done
+    set -- "${dr_args[@]}"
+  fi
+  case "$dr_command" in
+    status) cmd_status "$@" ;;
+    dry-run) cmd_dry_run "$@" ;;
+    log) cmd_log "$@" ;;
+    list) cmd_list "$@" ;;
+  esac
+}
+
 # ──────────────────────────────────────────────────────────────────────────────────────── cli ──
 need_game() {
   local id
@@ -258,6 +443,21 @@ print_game_status() {
   local cmd=("$@")
   (( ${#cmd[@]} )) || cmd=("%command%")
   build_command "$id" "${cmd[@]}"
+  if (( json_output )); then
+    local json_name json_enabled=false json_present=false
+    json_name="$(game_name "$id")"
+    game_enabled "$id" && json_enabled=true
+    [[ $game_file_exists == yes ]] && json_present=true
+    {
+      json_field appid string "$id"
+      json_field name optional "$json_name"
+      json_field enabled bool "$json_enabled"
+      json_field config_path string "$game_file"
+      json_field config_present bool "$json_present"
+      json_field command array "${final_cmd[@]}"
+    } | emit_json
+    return $?
+  fi
   printf 'appid: %s\n' "$id"
   local name; name="$(game_name "$id")"
   [[ -n $name ]] && printf 'name: %s\n' "$name"
@@ -271,6 +471,21 @@ cmd_status() {
     load_settings
     local total
     total="$(list_games | grep -c .)"
+    if (( json_output )); then
+      local json_last=""
+      if [[ -f $last_log ]]; then
+        [[ -r $last_log ]] || die "cannot read last launch log: $last_log"
+        json_last="$(sed -n 's/^time: //p' "$last_log")"
+      fi
+      {
+        json_field enable_all bool "$enable_all"
+        json_field exceptions array "${exceptions[@]}"
+        json_field installed_games int "$total"
+        json_field config_dir string "$conf_dir"
+        json_field last_launch optional "$json_last"
+      } | emit_json
+      return $?
+    fi
     printf 'enable_all: %s\n' "$([[ $enable_all == true ]] && echo yes || echo no)"
     printf 'exceptions: %s\n' "${#exceptions[@]}"
     printf 'installed_games: %s\n' "$total"
@@ -280,6 +495,12 @@ cmd_status() {
   fi
   local g="$1"; shift
   [[ ${1:-} == -- ]] && shift
+  if (( json_output )); then
+    local json_id
+    json_id="$(resolve_game "$g")" || die "unknown game: $g"
+    print_game_status "$json_id" "$@"
+    return $?
+  fi
   print_game_status "$(need_game "$g")" "$@"
 }
 
@@ -287,21 +508,60 @@ cmd_dry_run() {
   (( $# )) || die "usage: steam-launch-commander dry-run <game> [-- <command>...]"
   local g="$1"; shift
   [[ ${1:-} == -- ]] && shift
-  local id; id="$(need_game "$g")"
+  local id
+  if (( json_output )); then
+    id="$(resolve_game "$g")" || die "unknown game: $g"
+  else
+    id="$(need_game "$g")"
+  fi
   local cmd=("$@")
   (( ${#cmd[@]} )) || cmd=("%command%")
   build_command "$id" "${cmd[@]}"
+  if (( json_output )); then
+    local json_enabled=false json_applied=false
+    game_enabled "$id" && json_enabled=true
+    [[ $applied == yes ]] && json_applied=true
+    {
+      json_field appid string "$id"
+      json_field enabled bool "$json_enabled"
+      json_field applied bool "$json_applied"
+      json_field command array "${final_cmd[@]}"
+    } | emit_json
+    return $?
+  fi
   printf 'appid: %s\n' "$id"
   printf 'enabled: %s\n' "$(game_enabled "$id" && echo yes || echo no)"
   printf 'command: %s\n' "$(quote_words "${final_cmd[@]}")"
 }
 
 cmd_log() {
+  if (( json_output )); then
+    emit_json log "$last_log"
+    return $?
+  fi
   if [[ -f $last_log ]]; then cat "$last_log"; else printf 'last launch: none\n'; fi
 }
 
 cmd_list() {
   load_settings
+  if (( json_output )); then
+    local json_id json_name json_enabled
+    {
+      json_field enable_all bool "$enable_all"
+      json_field games array
+      while IFS=$'\t' read -r json_id json_name; do
+        [[ -n $json_id ]] || continue
+        json_enabled=false
+        game_enabled "$json_id" && json_enabled=true
+        printf '%s\0' games item 0
+        json_field appid string "$json_id"
+        json_field name string "$json_name"
+        json_field enabled bool "$json_enabled"
+        printf '%s\0' games end 0
+      done < <(list_games)
+    } | emit_json
+    return $?
+  fi
   printf 'enable_all: %s\n' "$([[ $enable_all == true ]] && echo yes || echo no)"
   local id name
   while IFS=$'\t' read -r id name; do
@@ -475,15 +735,16 @@ launch (Steam launch option):  steam-launch-commander %command%
   import <file>                     restore settings from an export
   panel [port]                      start the optional settings panel (default port 8765)
 
+Add --json to status, list, log, or dry-run to print JSON. Put it before -- <command>.
 <game> is an app id or an installed game's name.
 EOF
 }
 
 case "${1:-}" in
-  status) shift; cmd_status "$@" ;;
-  dry-run) shift; cmd_dry_run "$@" ;;
-  log|last-launch) shift; cmd_log "$@" ;;
-  list) shift; cmd_list "$@" ;;
+  status) shift; dispatch_read status "$@" ;;
+  dry-run) shift; dispatch_read dry-run "$@" ;;
+  log|last-launch) shift; dispatch_read log "$@" ;;
+  list) shift; dispatch_read list "$@" ;;
   set) shift; cmd_set "$@" ;;
   export) shift; cmd_export "$@" ;;
   import) shift; cmd_import "$@" ;;
