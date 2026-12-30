@@ -1,5 +1,18 @@
 # Steam Launch Commander
 
+**Fix a game's launch settings without digging through Steam.**
+
+Every game's launch options live in a plain file, and every launch is logged, including exactly what ran and how it ended. When a game won't start, you, a friend helping out, or any helper tool on your PC can see what went wrong with one short command and fix it with another. You don't need to click through Steam's properties windows, guess at launch strings, or reinstall anything.
+
+- See what's set: `steam-launch-commander status "My Game"`
+- See what happened last time: `steam-launch-commander log`
+- Preview a fix before launching: `steam-launch-commander dry-run "My Game"`
+- Change or undo a setting: `steam-launch-commander set "My Game" prefix --clear`
+
+Because the commands are short and the output is predictable, troubleshooting is quick whether it's done by hand or handed off to a script or assistant.
+
+## Under the hood
+
 Standalone Steam launch wrapper, CLI, optional local settings panel, and an unlisted Millennium plugin for managing per-game launch environments on Linux.
 
 ## What's included
@@ -184,7 +197,7 @@ Run `steam-launch-commander panel` (or `steam-launch-commander panel 9000`) and 
 
 ## Known incompatibilities
 
-- **Global Launch Options:** enable only one of this plugin or Global Launch Options. If both apply the wrapper, a game could receive it twice.
+- **Other global launch wrappers:** if another plugin also adds a launch wrapper to every game, enable only one of them. If both apply, a game could receive the wrapper twice.
 
 ## License
 
